@@ -29,6 +29,7 @@ MBON = {
 PROFILES = {
     'CUSA18683': MBON,
     'CUSA18758': MBON,
+    'CUSA15006': MBON,
 }
 DEFAULT = {'name': None, 'modules': ('libc.prx', 'libSceFios2.prx')}
 

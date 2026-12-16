@@ -134,7 +134,13 @@ def link(game, out, module_names=DEFAULT_MODULES, *, lower=None):
     if magic != b'G3PROBE2':
         raise ValueError('linker expects freshly prepared G3PROBE2')
     pos = 56
-    segments = [unpack('<3Q', raw, pos + i * 24) for i in range(ns)]
+    # PS4 maps executable/module segments in 16 KiB pages. Code can place a static variable in
+    # the padding between p_memsz and the end of its last 16 KiB page (CUSA15006 writes a global
+    # at image+0x271ff00, past its RW p_memsz 0x271c5bc). Keep the whole PS4 page in the segment
+    # so the runtime protects it with the segment's rights instead of the read-only image tail.
+    ps4_page = 0x4000
+    segments = [(address, (size + ps4_page - 1) & ~(ps4_page - 1), flags)
+                for address, size, flags in (unpack('<3Q', raw, pos + i * 24) for i in range(ns))]
     pos += ns * 24
     names = [span(raw, pos + i * 128, 128).split(b'\0', 1)[0].decode() for i in range(ni)]
     pos += ni * 128
@@ -175,7 +181,8 @@ def link(game, out, module_names=DEFAULT_MODULES, *, lower=None):
             if p['filesz'] > p['memsz']:
                 raise ValueError(f'{filename}: invalid segment size')
             image[base + p['vaddr']:base + p['vaddr'] + p['filesz']] = span(m['elf'], p['offset'], p['filesz'])
-            segments.append((base + p['vaddr'], p['memsz'], p['flags']))
+            segments.append((base + p['vaddr'],
+                             (p['memsz'] + ps4_page - 1) & ~(ps4_page - 1), p['flags']))
         tls = next((p for p in m['ph'] if p['type'] == 7), None)
         module_id = 0
         if tls:
@@ -254,6 +261,8 @@ def link(game, out, module_names=DEFAULT_MODULES, *, lower=None):
     procparam = next(p for p in main['ph'] if p['type'] == 0x61000001)
     executable_unwind = unwind_sections(image, 0, main['ph'])
     module_rows = [tuple(t[field] for field in boot_linked.MODULE6_FIELDS) for t in table]
+    if len(image) % ps4_page:
+        image.extend(bytes(ps4_page - len(image) % ps4_page))
     with (out / 'boot-linked.bin').open('wb') as f:
         # The executable's unwind tables, then each module's: the game's C++ runtime needs them
         # (sceKernelGetModuleInfoForUnwind) or the first exception it throws aborts the port.
