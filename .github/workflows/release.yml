@@ -110,7 +110,14 @@ jobs:
           "$RUNNER_TEMP/rustup-init" -y --profile minimal --default-toolchain none --no-modify-path
           source "$HOME/.cargo/env" 2>/dev/null || export PATH="$HOME/.cargo/bin:$PATH"
           (cd launcher-rust && rustup target add x86_64-pc-windows-gnu)
+      - name: Refresh Windows download snapshot and mirror
+        run: |
+          python3 -I packaging/windows/refresh_candidate.py --out .agent-work/windows-downloads/candidate.json --work .agent-work/windows-downloads/work
+          python3 -I -c "import json, pathlib; c = json.loads(pathlib.Path('.agent-work/windows-downloads/candidate.json').read_text(encoding='utf-8')); p = pathlib.Path('packaging/windows/approved-downloads.json'); m = json.loads(p.read_text(encoding='utf-8')); m['approved'] = c['approved']; m['provenance'] = c['provenance']; p.write_text(json.dumps(m, indent=2) + chr(10), encoding='utf-8')"
+          python3 -I packaging/windows/windows_mirror.py populate --mirror .agent-work/windows-mirror --msys2-cache .agent-work/windows-downloads/work --python-cache .agent-work/windows-downloads/work
       - name: Package
+        env:
+          EXMBO_WINDOWS_MIRROR: ${{ github.workspace }}/.agent-work/windows-mirror
         run: |
           source "$HOME/.cargo/env" 2>/dev/null || export PATH="$HOME/.cargo/bin:$PATH"
           bash packaging/windows/package.sh
