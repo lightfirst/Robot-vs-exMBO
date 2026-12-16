@@ -97,7 +97,8 @@ jobs:
           printf '%s  %s\n' "$LLVM_KEY_SHA256" "$key" | sha256sum -c -
           fpr=$(gpg --show-keys --with-colons --with-fingerprint "$key" | awk -F: '/^fpr:/{print $10; exit}')
           [[ $fpr == "$LLVM_KEY_FINGERPRINT" ]] || { echo "LLVM key fingerprint mismatch: $fpr" >&2; exit 1; }
-          sudo install -m 0644 "$key" /usr/share/keyrings/llvm.gpg
+          gpg --dearmor < "$key" | sudo tee /usr/share/keyrings/llvm.gpg >/dev/null
+          sudo chmod 0644 /usr/share/keyrings/llvm.gpg
           echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" | \
             sudo tee /etc/apt/sources.list.d/llvm.list >/dev/null
           sudo apt-get update
