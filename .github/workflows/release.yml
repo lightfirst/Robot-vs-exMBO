@@ -115,9 +115,14 @@ jobs:
           python3 -I packaging/windows/refresh_candidate.py --out .agent-work/windows-downloads/candidate.json --work .agent-work/windows-downloads/work
           python3 -I -c "import json, pathlib; c = json.loads(pathlib.Path('.agent-work/windows-downloads/candidate.json').read_text(encoding='utf-8')); p = pathlib.Path('packaging/windows/approved-downloads.json'); m = json.loads(p.read_text(encoding='utf-8')); m['approved'] = c['approved']; m['provenance'] = c['provenance']; p.write_text(json.dumps(m, indent=2) + chr(10), encoding='utf-8')"
           python3 -I packaging/windows/windows_mirror.py populate --mirror .agent-work/windows-mirror --msys2-cache .agent-work/windows-downloads/work --python-cache .agent-work/windows-downloads/work
+      - name: Build pinned Windows network dependencies
+        run: |
+          python3 -I packaging/windows/msys2_fetch.py --mirror .agent-work/windows-mirror .agent-work/windows-mirror/clang64.db .agent-work/net-deps/windows-sysroot/cache .agent-work/net-deps/windows-sysroot/root crt-git headers-git winpthreads libc++ libunwind compiler-rt vulkan-headers
+          sudo env PATH="$PATH" HOME="$HOME" EXMBO_WIN_ROOT="$PWD/.agent-work/net-deps/windows-sysroot/root" NETDEPS_PREFIX="$PWD/.agent-work/net-deps/windows" NETDEPS_CACHE="$PWD/.agent-work/net-deps/cache" NETDEPS_BUILD="$PWD/.agent-work/net-deps/build/windows" bash packaging/net-deps/build-inner.sh windows
       - name: Package
         env:
           EXMBO_WINDOWS_MIRROR: ${{ github.workspace }}/.agent-work/windows-mirror
+          EXMBO_NET_DEPS_ROOT: ${{ github.workspace }}/.agent-work/net-deps/windows
         run: |
           source "$HOME/.cargo/env" 2>/dev/null || export PATH="$HOME/.cargo/bin:$PATH"
           bash packaging/windows/package.sh
