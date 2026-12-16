@@ -1,0 +1,43 @@
+name: release-windows
+
+# Attaches the Windows zip from an existing successful build run to a GitHub release.
+# Used for the Windows-only fork builds where the upstream Linux AppImage job is not run.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag'
+        required: true
+        default: 'v0.8.0-rc12-fix1'
+      run_id:
+        description: 'Actions run id holding the Robot-vs-exMBO-windows.zip artifact'
+        required: true
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish-windows:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: Robot-vs-exMBO-windows.zip
+          path: dist
+          run-id: ${{ github.event.inputs.run_id }}
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag }}
+        run: |
+          (cd dist && sha256sum Robot-vs-exMBO-windows.zip > Robot-vs-exMBO-windows.zip.sha256)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/Robot-vs-exMBO-windows.zip dist/Robot-vs-exMBO-windows.zip.sha256 --clobber
+          else
+            gh release create "$TAG" --title "$TAG" \
+              --notes-file .github/windows-release-notes.md \
+              dist/Robot-vs-exMBO-windows.zip dist/Robot-vs-exMBO-windows.zip.sha256
+          fi
