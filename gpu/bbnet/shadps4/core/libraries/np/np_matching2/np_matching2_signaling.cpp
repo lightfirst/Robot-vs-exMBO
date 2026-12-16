@@ -1443,6 +1443,26 @@ void StartMatching2SignalingForRoomPeers(ContextObject& ctx, OrbisNpMatching2Roo
     }
 }
 
+// Non-blocking counterpart for callers on the ShadNet reader thread: the worker resolves the
+// endpoints, so RequestSignalingInfos never waits for a reply the blocked reader cannot read.
+void QueueMatching2SignalingForRoomPeers(ContextObject& ctx, OrbisNpMatching2RoomId room_id) {
+    std::vector<OrbisNpMatching2RoomMemberId> members;
+    {
+        std::lock_guard<std::recursive_mutex> lock(ctx.mutex);
+        const auto room_it = ctx.room_cache.find(room_id);
+        if (room_it == ctx.room_cache.end()) {
+            return;
+        }
+        members.reserve(room_it->second.members.size());
+        for (const auto& [member_id, member] : room_it->second.members) {
+            members.push_back(member_id);
+        }
+    }
+    for (const auto member_id : members) {
+        QueueMatching2PeerHandshakeRestart(ctx.ctx_id, room_id, member_id);
+    }
+}
+
 void QueueMatching2DeadForRoomPeers(ContextObject& ctx, OrbisNpMatching2RoomId room_id,
                                     s32 error_code) {
     struct DeadPeer {

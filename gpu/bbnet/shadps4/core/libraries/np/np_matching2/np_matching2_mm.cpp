@@ -343,7 +343,7 @@ void DispatchRequestComplete(const PendingRequest& pr, ShadNet::ErrorType error,
             std::lock_guard<std::recursive_mutex> lock(ctx->mutex);
             room_id = ctx->room_id;
         }
-        StartMatching2SignalingForRoomPeers(*ctx, room_id);
+        QueueMatching2SignalingForRoomPeers(*ctx, room_id);
     }
 }
 
@@ -881,7 +881,7 @@ void HandleRoomEvent(const ShadNet::NotifyRoomEvent& n) {
     ScheduleEvent(std::move(ev));
 
     if (event == ORBIS_NP_MATCHING2_ROOM_EVENT_MEMBER_JOINED) {
-        StartMatching2PeerHandshake(*ctx, room_id, member_id);
+        QueueMatching2PeerHandshakeRestart(ctx->ctx_id, room_id, member_id);
     }
 }
 
