@@ -1095,6 +1095,7 @@ pub fn cancel_pending_play(state: &mut State) {
 /// (`follow`).
 pub fn apply_set(state: &mut State, key: &str, value: Value) -> Task<Message> {
     let previous_server = state.store.text("online_server");
+    let previous_player_name = state.store.text("player_name");
     if state.store.set(key, value) {
         if online_intent(key) {
             cancel_pending_play(state);
@@ -1113,6 +1114,14 @@ pub fn apply_set(state: &mut State, key: &str, value: Value) -> Task<Message> {
         }
         if key == "online_mode" {
             state.server.refresh_host_code(&state.store);
+        }
+        // Clearing the Home Player name returns profile 1 to the default the game shows.
+        if key == "player_name"
+            && !state.game.is_live()
+            && crate::core::profiles::clean_name(&state.store.text("player_name")).is_empty()
+            && !crate::core::profiles::clean_name(&previous_player_name).is_empty()
+        {
+            game::reset_first_profile_name(state);
         }
         // A valid trophy key (or clearing it) re-extracts before PLAY, so the in-game notices do
         // not wait for the Trophies page to be opened.

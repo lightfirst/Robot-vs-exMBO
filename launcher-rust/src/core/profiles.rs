@@ -187,6 +187,23 @@ pub fn rename(user_dir: &Path, list: &mut [Profile], id: &str, name: &str) -> io
     write(user_dir, list)
 }
 
+/// Gives profile 1 the name the Home Player name says (cleaned as the runtime keeps it) and
+/// writes the list when it changed. A list without profile 1 is left as it is.
+pub fn set_first_name(user_dir: &Path, list: &mut [Profile], name: &str) -> io::Result<()> {
+    let wanted = clean_name(name);
+    let changed = match list.iter_mut().find(|p| p.id == "1") {
+        Some(profile) if clean_name(&profile.name) != wanted => {
+            profile.name = wanted;
+            true
+        }
+        _ => false,
+    };
+    if changed {
+        write(user_dir, list)?;
+    }
+    Ok(())
+}
+
 /// Deletes profile `id`: its line, then its save folder.
 pub fn delete(user_dir: &Path, list: &mut Vec<Profile>, id: &str) -> io::Result<()> {
     list.retain(|p| p.id != id);
@@ -396,6 +413,28 @@ mod tests {
         assert_eq!(list.len(), 3);
         // Read again: the file as it is, the old name no longer used.
         assert_eq!(read(dir.path(), "Other").unwrap(), list);
+    }
+
+    #[test]
+    fn the_first_profile_follows_the_home_name() {
+        let dir = dir();
+        fs::write(list_path(dir.path()), "1\tPlayer\n2\tLeah\n").unwrap();
+        let mut list = read(dir.path(), "").unwrap();
+        set_first_name(dir.path(), &mut list, "  Saber  ").unwrap();
+        assert_eq!(list[0].name, "Saber");
+        assert_eq!(list[1].name, "Leah");
+        assert_eq!(
+            fs::read_to_string(list_path(dir.path())).unwrap(),
+            "1\tSaber\n2\tLeah\n"
+        );
+        // A list without profile 1 stays as it is.
+        fs::write(list_path(dir.path()), "2\tLeah\n").unwrap();
+        let mut other = read(dir.path(), "").unwrap();
+        set_first_name(dir.path(), &mut other, "Saber").unwrap();
+        assert_eq!(
+            fs::read_to_string(list_path(dir.path())).unwrap(),
+            "2\tLeah\n"
+        );
     }
 
     #[test]

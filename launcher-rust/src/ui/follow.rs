@@ -70,7 +70,7 @@ const TABLE: [Row; 7] = [
     ),
     row(View::Patches, &["game_dir", "update_dir"], true, true),
     row(View::Backups, &["user_dir"], true, false),
-    row(View::Profiles, &["user_dir"], true, false),
+    row(View::Profiles, &["user_dir", "player_name"], true, false),
     row(View::Aspect, &["render_resolution"], true, false),
     row(
         View::Trophies,

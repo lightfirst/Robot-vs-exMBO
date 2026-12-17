@@ -137,13 +137,34 @@ pub fn pads_seen(state: &mut State, devices: &[crate::core::joysticks::Device]) 
 /// time).
 pub(crate) fn refresh_profiles(state: &mut State) {
     let player_name = state.store.text("player_name");
-    state.profiles = match profiles::read(&user_dir(state), &player_name) {
+    let user = user_dir(state);
+    state.profiles = match profiles::read(&user, &player_name) {
         Ok(list) => list,
         Err(e) => {
             state.log.push_text(&format!("Profiles: {e}\n"));
             Vec::new()
         }
     };
+    // Profile 1 shares the Home Player name: apply a saved Home name to the list, including
+    // lists made before the two were kept in step. The game's list is left alone while it runs.
+    if !state.game.is_live() {
+        let home_name = profiles::clean_name(&player_name);
+        if !home_name.is_empty() {
+            if let Err(e) = profiles::set_first_name(&user, &mut state.profiles, &home_name) {
+                state.log.push_text(&format!("Profiles: {e}\n"));
+            }
+        }
+    }
+}
+
+/// The Home Player name was cleared: profile 1 goes back to the default name.
+pub(crate) fn reset_first_profile_name(state: &mut State) {
+    if state.game.is_live() {
+        return;
+    }
+    let user = user_dir(state);
+    let result = profiles::set_first_name(&user, &mut state.profiles, "Player");
+    profiles_written(state, result);
 }
 
 /// The profile list changed on disk: tell when writing it failed.
@@ -166,6 +187,17 @@ pub fn profile_update(state: &mut State, message: ProfileMessage) -> Task<Messag
         ProfileMessage::Rename(id, name) => {
             let result = profiles::rename(&user, &mut state.profiles, &id, &name);
             profiles_written(state, result);
+            // Profile 1 shares the Home Player name: keep the Home field in step.
+            if id == "1" {
+                let home_name = state
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == "1")
+                    .map(|p| profiles::clean_name(&p.name));
+                if let Some(home_name) = home_name {
+                    state.store.set("player_name", Value::String(home_name));
+                }
+            }
         }
         ProfileMessage::Add => {
             let result = profiles::add(&user, &mut state.profiles, "").map(|_| ());
