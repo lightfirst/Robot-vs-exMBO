@@ -42,6 +42,91 @@ import game_files
 import port_api
 # The only title-id shape the cache may use; the same rule as trophies::cache_path.
 TITLE_ID_RE = re.compile(r'^[A-Z]{4}[0-9]{5}$')
+# A PS4 user name: at most 16 bytes of UTF-8, as in launcher-rust/src/core/profiles.rs.
+PROFILE_NAME_BYTES = 16
+
+
+def profile_name(text):
+    """The name as launcher-rust/src/core/profiles.rs clean_name keeps it."""
+    out = []
+    size = 0
+    for ch in text.lstrip():
+        code = ord(ch)
+        if code < 32 or 0x7F <= code <= 0x9F:
+            continue
+        width = len(ch.encode('utf-8'))
+        if size + width > PROFILE_NAME_BYTES:
+            break
+        out.append(ch)
+        size += width
+    return ''.join(out).rstrip()
+
+
+def sync_launcher_profile_name(user_dir, data):
+    """Give profile 1 the Home page's Player name, as the Game > Profiles page shows it.
+
+    The runtime and the launcher only seed profile 1 from EXMBO_PLAYER_NAME when
+    profiles.txt is first made; after that the saved list wins. The Home page's saved
+    player_name is the shared name, so carry it into profile 1 before the game starts.
+    An empty Home name leaves the existing profile name alone.
+    """
+    try:
+        settings = json.loads((Path(data) / 'settings.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return
+    if not isinstance(settings, dict) or not isinstance(settings.get('player_name'), str):
+        return
+    name = profile_name(settings['player_name'])
+    if not name:
+        return
+    path = Path(user_dir) / 'profiles.txt'
+    try:
+        existing = path.read_text(encoding='utf-8')
+    except FileNotFoundError:
+        existing = None
+    except OSError:
+        return
+    profiles = []
+    for line in (existing or '').splitlines():
+        if '\t' not in line:
+            continue
+        id_, old = line.split('\t', 1)
+        if not id_ or len(id_) >= 16 or not (id_.isascii() and id_.isdigit()):
+            continue
+        if any(p[0] == id_ for p in profiles):
+            continue
+        profiles.append((id_, profile_name(old)))
+    if not profiles:
+        profiles = [('1', name)]
+        try:
+            savedata = Path(user_dir) / 'savedata'
+            ids = [e.name for e in savedata.iterdir()
+                   if e.is_dir() and e.name != '1' and len(e.name) < 16
+                   and e.name.isascii() and e.name.isdigit()]
+        except OSError:
+            ids = []
+        profiles.extend((id_, f'Player {id_}') for id_ in sorted(ids, key=int))
+    else:
+        for index, (id_, _) in enumerate(profiles):
+            if id_ == '1':
+                profiles[index] = (id_, name)
+                break
+        else:
+            profiles.insert(0, ('1', name))
+    text = ''.join(f'{id_}\t{clean}\n' for id_, clean in profiles)
+    if existing == text:
+        return
+    temp = path.with_name('profiles.txt.tmp')
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp.write_bytes(text.encode('utf-8'))
+        os.replace(temp, path)
+    except OSError as error:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+        print(f'Profile name sync failed, starting anyway: {error}', flush=True)
 
 # Windows NTSTATUS exit codes are crashes, not exit statuses: Python reports them signed (an
 # access violation is -1073741819 for 0xC0000005) and `sys.exit()` ends up as a bare 1/-1 under
@@ -720,6 +805,7 @@ def main():
         # Robot-vs-exMBO-data (net-diag and caches then stayed there). Hand the re-homed
         # folder to the probe and the GPU library; a deliberate non-legacy GPU folder stays.
         env['EXMBO_USER_DIR'] = str(user_dir)
+        sync_launcher_profile_name(user_dir, data)
         gpu_dir = migrate.rehome_legacy_user_dir(
             Path(env.get('EXMBO_GPU_USER_DIR', user_dir)), data
         ).resolve()
