@@ -244,7 +244,7 @@ fn scan_segment(code: &[u8], address: u64) -> Result<(Vec<Site>, usize)> {
     let end = address
         .checked_add(code.len() as u64)
         .ok_or_else(|| Error::message("segment address overflow"))?;
-    let mut sites = Vec::new();
+    let mut sites: Vec<Site> = Vec::new();
     let mut fp_skipped = 0usize;
     let mut targets = HashSet::new();
     let mut candidates: Vec<(usize, u64, Vec<u8>)> = Vec::new();
