@@ -2,6 +2,7 @@
 #define _GNU_SOURCE   /* MAP_ANONYMOUS and REG_RIP under -std=c11 */
 #include <assert.h>
 #include <immintrin.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,6 +36,24 @@ static const uint8_t S5_CODE[] = {0xf3, 0x0f, 0xbd, 0xc7, 0x90, 0x90, 0x90, 0x90
 /* andn eax, ecx, edx */
 static const uint8_t ANDN_CODE[] = {0xc4, 0xe2, 0x70, 0xf2, 0xc2};
 enum { ANDN_AT = 0x0e0 };
+/* FP estimate sites: the stub computes the exact 1/x or 1/sqrt(x); each snippet loads its inputs
+ * from [rdi], runs the site and stores the result through [rsi].
+ * F1: vmovups xmm0,[rdi] ; vrsqrtps xmm1,xmm0 ; vmovups [rsi],xmm1 ; ret -> 4-byte RELOCATE site
+ * F2: same with ymm and dst==src (vrsqrtps ymm1,ymm1)                       -> 4-byte RELOCATE site
+ * F3: vmovups xmm3,[rdi] ; rcpss xmm3,[rdi+16] ; ...                       -> 5-byte JMP site (memory)
+ * F4: vmovups xmm2,[rdi] ; vrcpss xmm4,xmm2,[rdi+16] ; ...                 -> 5-byte JMP site (3 operands)
+ * F5: vmovups xmm0,[rdi] ; rsqrtps xmm1,xmm0 ; mov eax,ecx ; ...           -> 3-byte RELOCATE site
+ * F6: vmovups ymm2,[rdi] ; vmovups ymm3,[rdi+32] ; vrcpps xmm3,xmm2 ; ...  -> 4-byte RELOCATE site
+ *     whose VEX.128 result also zeroes ymm3's upper half. */
+static const uint8_t F1_CODE[] = {0xc5, 0xf8, 0x10, 0x07, 0xc5, 0xf8, 0x52, 0xc8, 0xc5, 0xf8, 0x11, 0x0e, 0xc3};
+static const uint8_t F2_CODE[] = {0xc5, 0xfc, 0x10, 0x0f, 0xc5, 0xfc, 0x52, 0xc9, 0xc5, 0xfc, 0x11, 0x0e,
+                                  0xc5, 0xf8, 0x77, 0xc3};
+static const uint8_t F3_CODE[] = {0xc5, 0xf8, 0x10, 0x1f, 0xf3, 0x0f, 0x53, 0x5f, 0x10, 0xc5, 0xf8, 0x11, 0x1e, 0xc3};
+static const uint8_t F4_CODE[] = {0xc5, 0xf8, 0x10, 0x17, 0xc5, 0xea, 0x53, 0x67, 0x10, 0xc5, 0xf8, 0x11, 0x26, 0xc3};
+static const uint8_t F5_CODE[] = {0xc5, 0xf8, 0x10, 0x07, 0x0f, 0x52, 0xc8, 0x89, 0xc8, 0xc5, 0xf8, 0x11, 0x0e, 0xc3};
+static const uint8_t F6_CODE[] = {0xc5, 0xfc, 0x10, 0x17, 0xc5, 0xfc, 0x10, 0x5f, 0x20, 0xc5, 0xf8, 0x53, 0xda,
+                                  0xc5, 0xfc, 0x11, 0x1e, 0xc5, 0xf8, 0x77, 0xc3};
+enum { F1_AT = 0x140, F2_AT = 0x180, F3_AT = 0x1c0, F4_AT = 0x200, F5_AT = 0x240, F6_AT = 0x280 };
 
 static unsigned char *region, *image, *stubs;
 static unsigned char pristine[PAGE];
@@ -54,6 +73,30 @@ static IsaSite site_at(uint64_t offset, uint8_t length, uint8_t kind, uint8_t mo
     s.base = ISA_NO_REG;
     s.index = ISA_NO_REG;
     memcpy(s.original, pristine + offset, length);
+    return s;
+}
+
+/* One FP site with all the fields the stubs and isa_emulate_fp read. */
+static IsaSite fp_site(uint64_t offset, uint8_t length, uint8_t kind, uint8_t mode, uint8_t width,
+                       uint8_t dst, uint8_t src1, uint8_t src2, uint8_t mem_slot, uint8_t base,
+                       int64_t disp, const uint8_t *relocated, uint8_t relocated_length) {
+    IsaSite s;
+    memset(&s, 0, sizeof s);
+    s.offset = offset;
+    s.length = length;
+    s.kind = kind;
+    s.width = width;
+    s.mode = mode;
+    s.dst = dst;
+    s.src1 = src1;
+    s.src2 = src2;
+    s.mem_slot = mem_slot;
+    s.base = base;
+    s.index = ISA_NO_REG;
+    s.disp = disp;
+    memcpy(s.original, pristine + offset, length);
+    s.relocated_length = relocated_length;
+    if (relocated_length) memcpy(s.relocated, relocated, relocated_length);
     return s;
 }
 
@@ -171,6 +214,175 @@ static void test_xmm_preserved(void) {
     assert(memcmp(xmm, pattern, sizeof xmm) == 0);
 }
 
+/* ---- FP estimate sites (CPU_SET_DET): exact 1/x and 1/sqrt(x) from isa_emulate_fp ---- */
+
+static uint32_t bits(float v) {
+    uint32_t u;
+    memcpy(&u, &v, sizeof u);
+    return u;
+}
+
+static void test_fp_vrsqrtps_xmm_relocates(void) {
+    reset_region();
+    IsaSite s = fp_site(F1_AT + 4, 4, ISA_VRSQRTPS, ISA_MODE_JMP_RELOCATE, 128, 1, 0, ISA_NO_REG,
+                        ISA_MEM_NONE, ISA_NO_REG, 0, pristine + F1_AT + 8, 4);
+    IsaTable *t = table_of(&s, 1);
+    IsaReport r = isa_rewrite_apply(t, image, stubs, 0xffffffffu);
+    assert(r.rewritten == 1 && r.relocated == 1 && r.fp == 1 && r.skipped == 0);
+    assert(image[F1_AT + 4] == 0xe9 && image + F1_AT + 9 + rel32_at(image + F1_AT + 5) == stubs);
+    static const float in[4] = {1.0f, 4.0f, 9.0f, -1.0f};
+    float out[4] = {0, 0, 0, 0};
+    Snippet f1 = (Snippet)(void *)(image + F1_AT);
+    f1((uint64_t)(uintptr_t)in, (uint64_t *)(uintptr_t)out);
+    for (int i = 0; i < 4; i++) assert(bits(out[i]) == bits(1.0f / sqrtf(in[i])));
+    assert(bits(out[3]) == 0xffc00000u);   /* rsqrt of a negative: the indefinite NaN */
+    assert(t->hits[0] == 1);
+}
+
+static void test_fp_vrsqrtps_ymm_relocates(void) {
+    reset_region();
+    /* dst == src: the helper must read the whole source before writing any of the result. */
+    IsaSite s = fp_site(F2_AT + 4, 4, ISA_VRSQRTPS_YMM, ISA_MODE_JMP_RELOCATE, 128, 1, 1, ISA_NO_REG,
+                        ISA_MEM_NONE, ISA_NO_REG, 0, pristine + F2_AT + 8, 4);
+    IsaTable *t = table_of(&s, 1);
+    IsaReport r = isa_rewrite_apply(t, image, stubs, 0xffffffffu);
+    assert(r.rewritten == 1 && r.relocated == 1 && r.fp == 1);
+    static const float in[8] = {1, 4, 9, 16, 0.25f, 2, 8, 64};
+    float out[8] = {0};
+    Snippet f2 = (Snippet)(void *)(image + F2_AT);
+    f2((uint64_t)(uintptr_t)in, (uint64_t *)(uintptr_t)out);
+    for (int i = 0; i < 8; i++) assert(bits(out[i]) == bits(1.0f / sqrtf(in[i])));
+}
+
+static void test_fp_rcpss_memory_and_upper_bits(void) {
+    reset_region();
+    IsaSite s = fp_site(F3_AT + 4, 5, ISA_RCPSS, ISA_MODE_JMP, 128, 3, ISA_NO_REG, ISA_NO_REG,
+                        ISA_MEM_SRC, 7, 16, NULL, 0);
+    IsaTable *t = table_of(&s, 1);
+    IsaReport r = isa_rewrite_apply(t, image, stubs, 0xffffffffu);
+    assert(r.rewritten == 1 && r.jmp == 1 && r.fp == 1);
+    struct { float pattern[4]; float value; } in;
+    float out[4];
+    Snippet f3 = (Snippet)(void *)(image + F3_AT);
+    static const float values[] = {4.0f, 0.0f, -0.0f, INFINITY};
+    /* 1/x is correctly rounded division: 1/4 (0.25), +inf, -inf, +0. */
+    static const uint32_t expected[] = {0x3e800000u, 0x7f800000u, 0xff800000u, 0u};
+    for (size_t i = 0; i < sizeof values / sizeof *values; i++) {
+        in.pattern[0] = 1.25f; in.pattern[1] = -2.5f; in.pattern[2] = 3.75f; in.pattern[3] = -4.25f;
+        in.value = values[i];
+        f3((uint64_t)(uintptr_t)&in, (uint64_t *)(uintptr_t)out);
+        assert(bits(out[0]) == expected[i]);
+        /* A legacy scalar form keeps the destination's upper bits (the vmovups loaded the
+         * pattern there; the site only rewrote the low word). */
+        assert(bits(out[1]) == bits(in.pattern[1]));
+        assert(bits(out[2]) == bits(in.pattern[2]));
+        assert(bits(out[3]) == bits(in.pattern[3]));
+    }
+}
+
+static void test_fp_vrcpss_three_operand(void) {
+    reset_region();
+    IsaSite s = fp_site(F4_AT + 4, 5, ISA_VRCPSS, ISA_MODE_JMP, 128, 4, 2, ISA_NO_REG,
+                        ISA_MEM_SRC, 7, 16, NULL, 0);
+    IsaTable *t = table_of(&s, 1);
+    IsaReport r = isa_rewrite_apply(t, image, stubs, 0xffffffffu);
+    assert(r.rewritten == 1 && r.jmp == 1 && r.fp == 1);
+    struct { float pattern[4]; float value; } in = {{1.25f, -2.5f, 3.75f, -4.25f}, 4.0f};
+    float out[4];
+    Snippet f4 = (Snippet)(void *)(image + F4_AT);
+    f4((uint64_t)(uintptr_t)&in, (uint64_t *)(uintptr_t)out);
+    assert(bits(out[0]) == bits(1.0f / in.value));
+    /* A VEX scalar form takes the destination's upper bits from operand 2. */
+    assert(bits(out[1]) == bits(in.pattern[1]));
+    assert(bits(out[2]) == bits(in.pattern[2]));
+    assert(bits(out[3]) == bits(in.pattern[3]));
+}
+
+static void test_fp_three_byte_site_relocates(void) {
+    reset_region();
+    /* rsqrtps xmm1, xmm0 is three bytes: the jmp covers the site plus the two bytes of the
+     * mov eax, ecx after it, which the stub re-executes whole. */
+    IsaSite s = fp_site(F5_AT + 4, 3, ISA_RSQRTPS, ISA_MODE_JMP_RELOCATE, 128, 1, 0, ISA_NO_REG,
+                        ISA_MEM_NONE, ISA_NO_REG, 0, pristine + F5_AT + 7, 2);
+    IsaTable *t = table_of(&s, 1);
+    IsaReport r = isa_rewrite_apply(t, image, stubs, 0xffffffffu);
+    assert(r.rewritten == 1 && r.relocated == 1 && r.jmp == 0 && r.fp == 1);
+    assert(image[F5_AT + 4] == 0xe9);
+    /* The jmp covers the site plus the two bytes of the relocated instruction; the one after
+     * them is untouched. */
+    assert(image[F5_AT + 9] == 0xc5);
+    static const float in[4] = {1, 4, 9, 16};
+    float out[4] = {0};
+    Snippet f5 = (Snippet)(void *)(image + F5_AT);
+    f5((uint64_t)(uintptr_t)in, (uint64_t *)(uintptr_t)out);
+    for (int i = 0; i < 4; i++) assert(bits(out[i]) == bits(1.0f / sqrtf(in[i])));
+}
+
+static void test_fp_vex128_zeroes_upper(void) {
+    reset_region();
+    IsaSite s = fp_site(F6_AT + 9, 4, ISA_VRCPPS, ISA_MODE_JMP_RELOCATE, 128, 3, 2, ISA_NO_REG,
+                        ISA_MEM_NONE, ISA_NO_REG, 0, pristine + F6_AT + 13, 4);
+    IsaTable *t = table_of(&s, 1);
+    IsaReport r = isa_rewrite_apply(t, image, stubs, 0xffffffffu);
+    assert(r.rewritten == 1 && r.relocated == 1 && r.fp == 1);
+    static const float in[8] = {1, 4, 9, 16, 1e30f, -2, 3, 5};
+    float out[8] = {0};
+    Snippet f6 = (Snippet)(void *)(image + F6_AT);
+    f6((uint64_t)(uintptr_t)in, (uint64_t *)(uintptr_t)out);
+    for (int i = 0; i < 4; i++) assert(bits(out[i]) == bits(1.0f / in[i]));
+    /* VEX.128 semantics: the destination's ymm upper half is zeroed. */
+    for (int i = 4; i < 8; i++) assert(bits(out[i]) == 0);
+}
+
+#define YMM_LOAD(n) "vmovups " #n "*32(%%rbx), %%ymm" #n "\n\t"
+#define YMM_STORE(n) "vmovups %%ymm" #n ", " #n "*32(%%rbx)\n\t"
+#define YMM_ALL(op) op(0) op(1) op(2) op(3) op(4) op(5) op(6) op(7) op(8) op(9) op(10) op(11) op(12) op(13) op(14) op(15)
+
+/* The FP stub calls C code between its saves: everything the helper might touch must come back
+ * untouched, flags included. */
+static void test_fp_state_preserved(void) {
+    reset_region();
+    IsaSite s = fp_site(F3_AT + 4, 5, ISA_RCPSS, ISA_MODE_JMP, 128, 3, ISA_NO_REG, ISA_NO_REG,
+                        ISA_MEM_SRC, 7, 16, NULL, 0);
+    IsaTable *t = table_of(&s, 1);
+    isa_rewrite_apply(t, image, stubs, 0xffffffffu);
+    unsigned char pattern[512], ymm[512];
+    for (int i = 0; i < 512; i++) pattern[i] = (unsigned char)(i * 61 + 7);
+    memcpy(ymm, pattern, sizeof ymm);
+    struct { float pattern[4]; float value; } in = {{1.25f, -2.5f, 3.75f, -4.25f}, 4.0f};
+    float out[4];
+    uint64_t flags[2] = {0, 0};
+    uint64_t fn = (uint64_t)(uintptr_t)(image + F3_AT);
+    uint64_t in_p = (uint64_t)(uintptr_t)&in, out_p = (uint64_t)(uintptr_t)out;
+    __asm__ volatile(YMM_ALL(YMM_LOAD)
+                     "pushfq\n\tpopq (%3)\n\t"
+                     "leaq -0x300(%%rsp), %%rsp\n\tcall *%%rax\n\tleaq 0x300(%%rsp), %%rsp\n\t"
+                     "pushfq\n\tpopq 8(%3)\n\t"
+                     YMM_ALL(YMM_STORE)
+                     : "+a"(fn), "+D"(in_p), "+S"(out_p)
+                     : "r"(flags), "b"(ymm)
+                     : "rcx", "rdx", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+                       "memory", "cc",
+                       "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8",
+                       "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+    assert(flags[0] == flags[1]);
+    /* rax was the snippet pointer, rsi/rdi the arguments: they come back clobbered, as the SysV
+     * caller-saved contract allows. ymm3 ends as the instructions alone would leave it: the
+     * snippet's VEX.128 vmovups loaded in.pattern and zeroed the ymm upper half, and the site
+     * rewrote only the low word (a legacy scalar form keeps the rest). Every other register is
+     * the saved pattern. */
+    assert(bits(out[0]) == 0x3e800000u);
+    assert(bits(out[1]) == bits(in.pattern[1]));
+    assert(bits(out[2]) == bits(in.pattern[2]));
+    assert(bits(out[3]) == bits(in.pattern[3]));
+    for (int reg = 0; reg < 16; reg++) {
+        if (reg == 3) continue;
+        for (int i = 0; i < 32; i++) assert(ymm[reg * 32 + i] == pattern[reg * 32 + i]);
+    }
+    assert(memcmp(ymm + 96, out, 16) == 0);
+    for (int i = 112; i < 128; i++) assert(ymm[i] == 0);
+}
+
 static void test_sets_filter(void) {
     reset_region();
     IsaTable *t = snippet_table();
@@ -237,7 +449,7 @@ static void test_table_load_fixture(const char *path) {
     assert(t->sites[0].kind == ISA_BLSR);
     assert(t->sites[1].mode == ISA_MODE_JMP_RELOCATE);
     assert(t->sites[5].mode == ISA_MODE_INT3);
-    assert(isa_stub_area_size(t) == 6 * 256);
+    assert(isa_stub_area_size(t) == 6 * ISA_STUB_BYTES);
     assert(isa_site_set(&t->sites[0]) == CPU_SET_BMI1);
     assert(isa_site_set(&t->sites[1]) == CPU_SET_MOVBE);
 }
@@ -322,9 +534,9 @@ static void test_site_of_stub(void) {
     reset_region();
     IsaTable *t = snippet_table();
     isa_rewrite_apply(t, image, stubs, 0xffffffffu);
-    assert(isa_rewrite_site_of_stub(t, (uintptr_t)stubs + 256 + 10) == 1);
+    assert(isa_rewrite_site_of_stub(t, (uintptr_t)stubs + ISA_STUB_BYTES + 10) == 1);
     assert(isa_rewrite_site_of_stub(t, (uintptr_t)stubs - 1) == -1);
-    assert(isa_rewrite_site_of_stub(t, (uintptr_t)stubs + t->count * 256) == -1);
+    assert(isa_rewrite_site_of_stub(t, (uintptr_t)stubs + t->count * ISA_STUB_BYTES) == -1);
 }
 
 static void test_report_top_sites(void) {
@@ -434,10 +646,23 @@ int main(int argc, char **argv) {
     memcpy(pristine + S4, S4_CODE, sizeof S4_CODE);
     memcpy(pristine + S5, S5_CODE, sizeof S5_CODE);
     memcpy(pristine + ANDN_AT, ANDN_CODE, sizeof ANDN_CODE);
+    memcpy(pristine + F1_AT, F1_CODE, sizeof F1_CODE);
+    memcpy(pristine + F2_AT, F2_CODE, sizeof F2_CODE);
+    memcpy(pristine + F3_AT, F3_CODE, sizeof F3_CODE);
+    memcpy(pristine + F4_AT, F4_CODE, sizeof F4_CODE);
+    memcpy(pristine + F5_AT, F5_CODE, sizeof F5_CODE);
+    memcpy(pristine + F6_AT, F6_CODE, sizeof F6_CODE);
     test_jmp_site();
     test_relocated_site();
     test_adjacent_sites();
     test_xmm_preserved();
+    test_fp_vrsqrtps_xmm_relocates();
+    test_fp_vrsqrtps_ymm_relocates();
+    test_fp_rcpss_memory_and_upper_bits();
+    test_fp_vrcpss_three_operand();
+    test_fp_three_byte_site_relocates();
+    test_fp_vex128_zeroes_upper();
+    test_fp_state_preserved();
     test_sets_filter();
     test_skipped_when_bytes_differ();
     test_table_mismatch();

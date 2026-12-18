@@ -847,9 +847,20 @@ int main(int argc, char **argv) {
     }
     if (!cpu_supported(missing, sizeof missing)) return 20;
     if (cpu_missing_sets) printf("CPU: missing %s\n", missing);
-    /* EXMBO_ISA_REWRITE=0 never rewrites, =1 rewrites every site; by default the sets the CPU lacks. */
+    /* EXMBO_ISA_REWRITE=0 never rewrites, =1 rewrites every site; by default the sets the CPU
+     * lacks. On top of that, the approximate reciprocal instructions (rcpss/rcpps/rsqrtss/
+     * rsqrtps and their VEX forms) are always rewritten: they are not correctly rounded and
+     * Intel and AMD return different values for the same input, which desyncs lockstep online
+     * play. EXMBO_FP_DETERMINIZE=0 turns that off (EXMBO_ISA_REWRITE=0 turns both off). */
     const char *policy = getenv("EXMBO_ISA_REWRITE");
-    unsigned isa_sets = policy && !strcmp(policy, "1") ? 0xffffffffu : policy && !strcmp(policy, "0") ? 0 : cpu_missing_sets;
+    const char *fp_policy = getenv("EXMBO_FP_DETERMINIZE");
+    unsigned isa_sets;
+    if (policy && !strcmp(policy, "0")) {
+        isa_sets = 0;
+    } else {
+        isa_sets = policy && !strcmp(policy, "1") ? 0xffffffffu : cpu_missing_sets;
+        if (!fp_policy || strcmp(fp_policy, "0")) isa_sets |= CPU_SET_DET;
+    }
     if (cpu_missing_sets && !isa_sets) {
         printf("STOP: this CPU lacks %s and the rewrite is disabled (EXMBO_ISA_REWRITE=0)\n", missing);
         return 20;
@@ -1041,6 +1052,8 @@ int main(int argc, char **argv) {
     }
     isa_table = isa_sets && isa_file ? isa_table_load(isa_file) : NULL;
     if (!isa_table && cpu_missing_sets) { printf("STOP: this CPU lacks %s and no rewrite table matches the image\n", missing); return 20; }
+    if (!isa_table && (isa_sets & CPU_SET_DET))
+        printf("ISA: FP determinism unavailable: no rewrite table for this image\n");
     /* The stubs follow the image in the same low mapping (rel32 jmps reach them). */
     size_t stub_area = isa_table ? round_page(isa_stub_area_size(isa_table)) : 0;
     /* Then one page for the menu pointer's hooks (runtime_menu_pointer.c), also in rel32 reach. */
@@ -1166,8 +1179,10 @@ int main(int argc, char **argv) {
             _exit(20); /* no destructors: GPU threads are running */
         }
         if (isa_sets == 0xffffffffu) printf("ISA: forced rewrite of all %u sites (EXMBO_ISA_REWRITE=1), %u skipped\n", r.rewritten, r.skipped);
-        else printf("ISA: CPU lacks %s: %u sites rewritten (%u jmp, %u relocated, %u int3), %u skipped\n",
+        else if (cpu_missing_sets) printf("ISA: CPU lacks %s: %u sites rewritten (%u jmp, %u relocated, %u int3), %u skipped\n",
                     missing, r.rewritten, r.jmp, r.relocated, r.int3, r.skipped);
+        else printf("ISA: FP determinism: %u rsqrt/rcp sites rewritten for cross-CPU online play, %u skipped\n",
+                    r.fp, r.skipped);
         runtime_set_report_hook(isa_report_hook);
         protect(stubs, stub_area, 5);
     }

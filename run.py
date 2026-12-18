@@ -230,11 +230,16 @@ def parse_cpu_features(output):
 
 
 def isa_rewrite_wanted(missing, env):
-    """EXMBO_ISA_REWRITE=1 forces the ISA rewrite table, 0 disables it; otherwise the CPU decides."""
+    """EXMBO_ISA_REWRITE=1 forces the ISA rewrite table, 0 disables it; otherwise the CPU's missing
+    sets decide. The table is wanted on every CPU unless both are off: the rewrite also replaces
+    the approximate reciprocal instructions for cross-CPU online play (EXMBO_FP_DETERMINIZE=0
+    turns that off, EXMBO_ISA_REWRITE=0 turns everything off)."""
     policy = env.get('EXMBO_ISA_REWRITE')
     if policy in ('0', '1'):
         return policy == '1'
-    return bool(missing)
+    if env.get('EXMBO_FP_DETERMINIZE') == '0':
+        return bool(missing)
+    return True
 
 
 def run_script(name, *args, capture=False, check=True):

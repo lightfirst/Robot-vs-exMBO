@@ -192,7 +192,11 @@ done
 "$CXX" -std=c++20 -O2 -g -Wall -Wextra -Werror -c src/crash_handler_cpp.cpp -o $OUT/crash_handler_cpp.o
 # isa_emulate runs inside guest code: no XMM/YMM.
 "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -mgeneral-regs-only -c src/isa_emulate.c -o $OUT/isa_emulate.o
-"$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -no-pie "${includes[@]}" -I. -Isrc src/probe.c src/crash_handler.c "${runtime[@]}" src/cpu_check.c src/env_compat.c src/vulkan_smoke.c $OUT/isa_emulate.o src/isa_rewrite.c "${ngs2[@]}" $OUT/crash_handler_cpp.o $OUT/libatrac9.a -lstdc++ -lm "${gpu[@]}" "${libraries[@]}" -o $OUT/exmbo
+# isa_emulate_fp computes the exact rsqrt/rcp replacements from the FP stubs: it needs SSE
+# (-fno-math-errno keeps sqrtf a single sqrtss; the guest's MXCSR stays in effect) and runs with
+# the FP state saved around the call, so unlike isa_emulate it may use XMM registers.
+"$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -fno-math-errno -c src/isa_emulate_fp.c -o $OUT/isa_emulate_fp.o
+"$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -no-pie "${includes[@]}" -I. -Isrc src/probe.c src/crash_handler.c "${runtime[@]}" src/cpu_check.c src/env_compat.c src/vulkan_smoke.c $OUT/isa_emulate.o $OUT/isa_emulate_fp.o src/isa_rewrite.c "${ngs2[@]}" $OUT/crash_handler_cpp.o $OUT/libatrac9.a -lstdc++ -lm "${gpu[@]}" "${libraries[@]}" -o $OUT/exmbo
 echo "Built $PWD/$OUT/exmbo"
 # GPU check for run.sh (live_resolution=auto): links only the Vulkan loader.
 "$CC" -std=c11 -O2 -Wall -Wextra -Werror -Igpu/shadps4 -Isrc tools/gpu_capabilities.c src/env_compat.c "${libraries[@]}" -o $OUT/exmbo-gpu-capabilities
@@ -285,7 +289,7 @@ if [[ ${1:-} == --test ]]; then
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -mbmi -mlzcnt -mmovbe -I. -Isrc tests/test_isa_emulate.c $OUT/isa_emulate.o -o $OUT/isa-emulate-test
     $OUT/isa-emulate-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -c src/isa_rewrite.c -I. -Isrc -o $OUT/isa_rewrite.o
-    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -mbmi -mlzcnt -I. -Isrc tests/test_isa_stub.c $OUT/isa_rewrite.o $OUT/isa_emulate.o -o $OUT/isa-stub-test
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -mbmi -mlzcnt -I. -Isrc tests/test_isa_stub.c $OUT/isa_rewrite.o $OUT/isa_emulate.o $OUT/isa_emulate_fp.o -o $OUT/isa-stub-test
     $OUT/isa-stub-test tests/data/isa_fixture.bin
     ninja -C $OUT/gpu settings-keep-test >> $OUT/gpu-build.log 2>&1 && (cd "$OUT" && gpu/settings-keep-test)
     ninja -C $OUT/gpu no-msaa-test >> $OUT/gpu-build.log 2>&1 && $OUT/gpu/no-msaa-test

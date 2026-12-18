@@ -27,13 +27,27 @@ except ImportError:
 
 (KIND_MOVBE_LOAD, KIND_MOVBE_STORE, KIND_LZCNT, KIND_TZCNT, KIND_ANDN, KIND_BEXTR,
  KIND_BLSI, KIND_BLSMSK, KIND_BLSR, KIND_VCVTPH2PS, KIND_VCVTPS2PH) = range(1, 12)
+(KIND_RCPPS, KIND_RCPSS, KIND_RSQRTPS, KIND_RSQRTSS,
+ KIND_VRCPPS, KIND_VRCPSS, KIND_VRSQRTPS, KIND_VRSQRTSS,
+ KIND_VRCPPS_YMM, KIND_VRSQRTPS_YMM) = range(12, 22)
 MODE_JMP, MODE_JMP_RELOCATE, MODE_INT3, MODE_UNSUPPORTED = range(4)
 NO_REG = 0xFF
 HEADER = struct.Struct('<8sQ32sII8x')                # magic, image size, sha256, sites, unsupported
 RECORD = struct.Struct('<QBBBBBBBBBBBB4xq15sB15sx')  # mirrors IsaSite in the C loader
 SET_OF_KIND = {KIND_MOVBE_LOAD: 'MOVBE', KIND_MOVBE_STORE: 'MOVBE', KIND_LZCNT: 'LZCNT',
                KIND_TZCNT: 'BMI1', KIND_ANDN: 'BMI1', KIND_BEXTR: 'BMI1', KIND_BLSI: 'BMI1',
-               KIND_BLSMSK: 'BMI1', KIND_BLSR: 'BMI1', KIND_VCVTPH2PS: 'F16C', KIND_VCVTPS2PH: 'F16C'}
+               KIND_BLSMSK: 'BMI1', KIND_BLSR: 'BMI1', KIND_VCVTPH2PS: 'F16C', KIND_VCVTPS2PH: 'F16C',
+               KIND_RCPPS: 'DET', KIND_RCPSS: 'DET', KIND_RSQRTPS: 'DET', KIND_RSQRTSS: 'DET',
+               KIND_VRCPPS: 'DET', KIND_VRCPSS: 'DET', KIND_VRSQRTPS: 'DET', KIND_VRSQRTSS: 'DET',
+               KIND_VRCPPS_YMM: 'DET', KIND_VRSQRTPS_YMM: 'DET'}
+# The approximate reciprocal instructions are rewritten on every CPU (CPU_SET_DET in the loader):
+# they are not correctly rounded, and Intel and AMD give different results for the same input,
+# which desyncs lockstep online play. The stub computes the exact 1/x or 1/sqrt(x) instead.
+# The *_YMM kinds are the 256-bit packed forms: the record's width byte cannot hold 256, so the
+# width stays 128 for every FP site and the kind carries the lane count.
+FP_KINDS = {KIND_RCPPS, KIND_RCPSS, KIND_RSQRTPS, KIND_RSQRTSS,
+            KIND_VRCPPS, KIND_VRCPSS, KIND_VRSQRTPS, KIND_VRSQRTSS,
+            KIND_VRCPPS_YMM, KIND_VRSQRTPS_YMM}
 
 
 @dataclass
@@ -63,7 +77,10 @@ def kind_of(ins):
     return {Mnemonic.LZCNT: KIND_LZCNT, Mnemonic.TZCNT: KIND_TZCNT, Mnemonic.ANDN: KIND_ANDN,
             Mnemonic.BEXTR: KIND_BEXTR, Mnemonic.BLSI: KIND_BLSI, Mnemonic.BLSMSK: KIND_BLSMSK,
             Mnemonic.BLSR: KIND_BLSR, Mnemonic.VCVTPH2PS: KIND_VCVTPH2PS,
-            Mnemonic.VCVTPS2PH: KIND_VCVTPS2PH}.get(m)
+            Mnemonic.VCVTPS2PH: KIND_VCVTPS2PH, Mnemonic.RCPPS: KIND_RCPPS, Mnemonic.RCPSS: KIND_RCPSS,
+            Mnemonic.RSQRTPS: KIND_RSQRTPS, Mnemonic.RSQRTSS: KIND_RSQRTSS, Mnemonic.VRCPPS: KIND_VRCPPS,
+            Mnemonic.VRCPSS: KIND_VRCPSS, Mnemonic.VRSQRTPS: KIND_VRSQRTPS,
+            Mnemonic.VRSQRTSS: KIND_VRSQRTSS}.get(m)
 
 
 def register_number(reg):
@@ -71,7 +88,9 @@ def register_number(reg):
 
 
 def site_of(ins, kind, original):
-    """Operands in order fill dst, src1, src2; the memory operand leaves its slot NO_REG."""
+    """Operands in order fill dst, src1, src2; the memory operand leaves its slot NO_REG.
+    FP sites the stubs cannot run (segment override, LOCK, 32-bit addressing) return None: the
+    instruction stays as it is rather than getting an UNSUPPORTED record that stops the game."""
     regs, mem_slot, width = [NO_REG] * 3, 0, 0
     for i in range(ins.op_count):
         if ins.op_kind(i) == OpKind.REGISTER:
@@ -79,13 +98,21 @@ def site_of(ins, kind, original):
             width = width or RegisterExt.size(ins.op_register(i)) * 8
         elif ins.op_kind(i) == OpKind.MEMORY:
             mem_slot = 1 if i == 0 else 2
-    if SET_OF_KIND[kind] == 'F16C':
+    if kind in FP_KINDS:
+        if kind in (KIND_VRCPPS, KIND_VRSQRTPS) and width == 256:
+            kind = KIND_VRCPPS_YMM if kind == KIND_VRCPPS else KIND_VRSQRTPS_YMM
+        width = 128
+    elif SET_OF_KIND[kind] == 'F16C':
         width = 0
+    bad_addressing = ins.segment_prefix != Register.NONE or ins.has_lock_prefix
+    if mem_slot:
+        bad_addressing |= any(r != Register.NONE and RegisterExt.size(r) != 8 for r in (ins.memory_base, ins.memory_index))
+    if kind in FP_KINDS and bad_addressing:
+        return None
     base = index = NO_REG
     scale = mem_flags = disp = 0
-    unsupported = SET_OF_KIND[kind] == 'F16C' or ins.segment_prefix != Register.NONE or ins.has_lock_prefix
+    unsupported = SET_OF_KIND[kind] == 'F16C' or bad_addressing
     if mem_slot:
-        unsupported |= any(r != Register.NONE and RegisterExt.size(r) != 8 for r in (ins.memory_base, ins.memory_index))
         scale = ins.memory_index_scale
         if ins.is_ip_rel_memory_operand:
             mem_flags, disp = 1, ins.ip_rel_memory_address
@@ -93,7 +120,13 @@ def site_of(ins, kind, original):
             base, index = register_number(ins.memory_base), register_number(ins.memory_index)
             disp = ins.memory_displacement  # iced reports it as u64; the table stores int64
             disp -= (1 << 64) if disp >= 1 << 63 else 0
-    mode = MODE_UNSUPPORTED if unsupported else MODE_JMP if ins.len >= 5 else MODE_INT3
+    if kind in FP_KINDS:
+        # No UNSUPPORTED and no int3 (the trap path carries no FP state): 4-byte and 3-byte sites
+        # become JMP_RELOCATE when the scanner sees a plain instruction after them, and sites it
+        # cannot upgrade stay unpatched (scan_segment drops them and counts them).
+        mode = MODE_JMP if ins.len >= 5 else MODE_INT3
+    else:
+        mode = MODE_UNSUPPORTED if unsupported else MODE_JMP if ins.len >= 5 else MODE_INT3
     return Site(ins.ip, ins.len, kind, width, mode, *regs, mem_slot, base, index, scale, mem_flags, disp, original, b'')
 
 
@@ -104,30 +137,42 @@ def is_plain(ins, end):
 
 
 def scan_segment(code, address):
-    """Sites of one executable segment loaded at address, in address order."""
+    """(Sites, fp encodings skipped) of one executable segment loaded at address, in address order."""
     if iced_x86 is None:
         raise RuntimeError('iced_x86 is not installed')
     end = address + len(code)
     sites, targets, candidates = [], set(), []
-    pending = None  # 4-byte site waiting for the instruction after it
+    pending = None  # 3- or 4-byte site waiting for the instruction after it
+    fp_skipped = 0
     for ins in Decoder(64, code, ip=address):
         if ins.flow_control in (FlowControl.UNCONDITIONAL_BRANCH, FlowControl.CONDITIONAL_BRANCH, FlowControl.CALL) \
                 and ins.op0_kind == OpKind.NEAR_BRANCH64:
             targets.add(ins.near_branch_target)
-        if pending is not None and is_plain(ins, end):
+        if pending is not None and is_plain(ins, end) and ins.len + pending.length >= 5:
             candidates.append((pending, ins.ip, code[ins.ip - address:ins.next_ip - address]))
         pending = None
         kind = kind_of(ins)
         if kind is None:
             continue
         site = site_of(ins, kind, code[ins.ip - address:ins.next_ip - address])
+        if site is None:
+            fp_skipped += 1
+            continue
         sites.append(site)
-        if site.mode == MODE_INT3 and ins.len == 4:
+        if site.mode == MODE_INT3 and ins.len in (3, 4):
             pending = site
     for site, ip, relocated in candidates:
         if ip not in targets:
             site.mode, site.relocated = MODE_JMP_RELOCATE, relocated
-    return sites
+    # FP sites that never got a relocated instruction cannot be patched: the jmp would not fit and
+    # the int3 path carries no FP state. They stay the approximate instruction; count them.
+    kept = []
+    for site in sites:
+        if site.kind in FP_KINDS and site.mode == MODE_INT3:
+            fp_skipped += 1
+            continue
+        kept.append(site)
+    return kept, fp_skipped
 
 
 def read_boot_linked(data, source='boot-linked.bin'):
@@ -145,12 +190,16 @@ def encode_table(image, sites):
     return b''.join(table)
 
 
-def summary(sites):
+def summary(sites, fp_skipped=0):
     sets = [SET_OF_KIND[s.kind] for s in sites]
     modes = [s.mode for s in sites]
     per_set = ', '.join(f'{name} {sets.count(name)}' for name in ('MOVBE', 'BMI1', 'LZCNT', 'F16C'))
-    return (f'ISA: {len(sites)} sites ({per_set}); {modes.count(MODE_JMP_RELOCATE)} relocated, '
+    line = (f'ISA: {len(sites)} sites ({per_set}); {modes.count(MODE_JMP_RELOCATE)} relocated, '
             f'{modes.count(MODE_INT3)} int3, {modes.count(MODE_UNSUPPORTED)} unsupported')
+    fp = sets.count('DET')
+    if fp or fp_skipped:
+        line += f'; {fp} fp sites patched, {fp_skipped} fp encodings skipped'
+    return line
 
 
 def fixture_code():
@@ -174,13 +223,17 @@ def main(argv):
         if iced_x86 is None:
             raise RuntimeError('iced_x86 is not installed')
         segments, image = read_boot_linked(a.boot.read_bytes())
-        sites = [site for address, size, flags in segments if flags & 1
-                 for site in scan_segment(span(image, address, size), address)]
+        sites, fp_skipped = [], 0
+        for address, size, flags in segments:
+            if flags & 1:
+                found, skipped = scan_segment(span(image, address, size), address)
+                sites += found
+                fp_skipped += skipped
         (a.out / 'isa-rewrite.bin').write_bytes(encode_table(image, sites))
     except (OSError, ValueError, RuntimeError) as e:
         print(f'ISA: rewrite table unavailable ({e})')
         return 1
-    print(summary(sites))
+    print(summary(sites, fp_skipped))
     return 0
 
 

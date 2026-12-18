@@ -71,17 +71,20 @@ static int register_valid(uint8_t reg) { return reg <= 15 || reg == ISA_NO_REG; 
  * or a relocated instruction (mode 1), an int3 site is 4 bytes, and every write stays inside the image.
  * The writer stores scale 0 without a memory operand, else iced's scale (1 when there is no index). */
 static int record_valid(const IsaSite *s, uint64_t image_size) {
-    if (s->length < 4 || s->length > 15 || s->relocated_length > 15) return 0;
-    if (s->kind < ISA_MOVBE_LOAD || s->kind > ISA_VCVTPS2PH || s->mode > ISA_MODE_UNSUPPORTED) return 0;
+    if (s->length < 3 || s->length > 15 || s->relocated_length > 15) return 0;
+    if (s->kind < ISA_MOVBE_LOAD || s->kind > ISA_VRSQRTPS_YMM || s->mode > ISA_MODE_UNSUPPORTED) return 0;
     if (!register_valid(s->dst) || !register_valid(s->src1) || !register_valid(s->src2) || !register_valid(s->base) ||
         !register_valid(s->index) || s->mem_slot > ISA_MEM_SRC)
         return 0;
     if (s->kind <= ISA_BLSR && s->width != 16 && s->width != 32 && s->width != 64) return 0;
+    if (ISA_IS_FP(s->kind) && s->width != 128) return 0;
     if (s->scale != 1 && s->scale != 2 && s->scale != 4 && s->scale != 8 && !(s->scale == 0 && s->index == ISA_NO_REG))
         return 0;
     if (s->mode == ISA_MODE_JMP && s->length < JMP_BYTES) return 0;
     if (s->mode == ISA_MODE_INT3 && s->length != 4) return 0;
-    if (s->mode == ISA_MODE_JMP_RELOCATE && (s->length != 4 || s->relocated_length == 0)) return 0;
+    /* 3-byte sites (rsqrtps/rcpps xmm, xmm) also relocate: the jmp covers the site plus the first
+     * two bytes of the next instruction, whose whole bytes the stub re-executes. */
+    if (s->mode == ISA_MODE_JMP_RELOCATE && ((s->length != 4 && s->length != 3) || s->relocated_length == 0)) return 0;
     uint64_t end = s->mode == ISA_MODE_JMP_RELOCATE ? 4u + s->relocated_length : s->length;
     return s->offset <= image_size && end <= image_size - s->offset;
 }
@@ -146,11 +149,18 @@ unsigned isa_site_set(const IsaSite *s) {
     case ISA_LZCNT: return CPU_SET_LZCNT;
     case ISA_TZCNT: case ISA_ANDN: case ISA_BEXTR: case ISA_BLSI: case ISA_BLSMSK: case ISA_BLSR: return CPU_SET_BMI1;
     case ISA_VCVTPH2PS: case ISA_VCVTPS2PH: return CPU_SET_F16C;
+    case ISA_RCPPS: case ISA_RCPSS: case ISA_RSQRTPS: case ISA_RSQRTSS:
+    case ISA_VRCPPS: case ISA_VRCPSS: case ISA_VRSQRTPS: case ISA_VRSQRTSS:
+    case ISA_VRCPPS_YMM: case ISA_VRSQRTPS_YMM: return CPU_SET_DET;
     default: return 0;
     }
 }
 
 /* ---- stub emission (spec 5.5) ---- */
+
+/* The FP stubs work on a larger frame: gpr[16] at [rsp+0x00], ymm0-15 at [rsp+0x80] (32 bytes each),
+ * flags from pushfq at [rsp-8]; the guest's rsp is rsp_at_entry = rsp_new + 0x2c0. */
+enum { FP_FRAME = 0x2c0, FP_YMM_AT = 0x80 };
 
 static void emit_u8(unsigned char **p, uint8_t v) { *(*p)++ = v; }
 static void emit_u32(unsigned char **p, uint32_t v) { for (int i = 0; i < 4; i++) emit_u8(p, (uint8_t)(v >> 8 * i)); }
@@ -179,6 +189,72 @@ static int rel32_to(const unsigned char *next, const unsigned char *target, int3
     return 1;
 }
 
+/* vmovups [rsp+disp32], ymmN (store) or ymmN, [rsp+disp32] (load): VEX.256.0F.WIG. */
+static void emit_ymm_op(unsigned char **p, int reg, int store, unsigned disp) {
+    if (reg < 8) {
+        emit_u8(p, 0xc5);
+        emit_u8(p, 0xfc);                      /* R=1, vvvv=1111, L=1, pp=00 */
+    } else {
+        emit_u8(p, 0xc4);
+        emit_u8(p, 0x61);                      /* R=0 (register 8-15), X=1, B=1, mmmmm=00001 */
+        emit_u8(p, 0x7c);                      /* W=0, vvvv=1111, L=1, pp=00 */
+    }
+    emit_u8(p, store ? 0x11 : 0x10);               /* vmovups m256,ymm (store) or ymm,m256 (load) */
+    emit_u8(p, (uint8_t)(0x84 | (reg & 7) << 3));   /* mod=10 (disp32), reg=reg&7, rm=100 (SIB) */
+    emit_u8(p, 0x24);                               /* SIB: no index, base=rsp */
+    emit_u32(p, disp);
+}
+
+/* Stub for the FP estimate kinds: saves ymm0-15 as well, lets isa_emulate_fp compute the exact
+ * result into the saved state and restores everything from it. Same conventions as the integer
+ * stub; the guest's MXCSR (rounding, FTZ/DAZ) stays in effect for the helper, as for the real
+ * instruction. Like the integer stub it writes its frame below the guest's rsp. */
+static size_t emit_fp_stub(unsigned char *code, const unsigned char *at, const IsaSite *s, uint64_t *hit,
+                           unsigned char *image) {
+    static const uint8_t lea_rsp_down[] = {0x48, 0x8d, 0xa4, 0x24, 0x40, 0xfd, 0xff, 0xff};   /* lea rsp,[rsp-0x2c0] */
+    static const uint8_t lea_rax_rsp_up[] = {0x48, 0x8d, 0x84, 0x24, 0xc0, 0x02, 0x00, 0x00}; /* lea rax,[rsp+0x2c0] */
+    static const uint8_t lea_rsp_up[] = {0x48, 0x8d, 0xa4, 0x24, 0xc0, 0x02, 0x00, 0x00};     /* lea rsp,[rsp+0x2c0] */
+    unsigned char *p = code;
+    emit_bytes(&p, lea_rsp_down, sizeof lea_rsp_down);
+    for (int reg = 0; reg < 16; reg++)
+        emit_ymm_op(&p, reg, 1, FP_YMM_AT + 32u * (unsigned)reg);
+    for (int reg = 0; reg < 16; reg++)
+        if (reg != 4) emit_mov_store(&p, reg, (uint8_t)(8 * reg));
+    emit_bytes(&p, lea_rax_rsp_up, sizeof lea_rax_rsp_up);
+    emit_mov_store(&p, 0, 8 * 4);                                   /* gpr[4] = guest rsp */
+    emit_u8(&p, 0x9c);                                              /* pushfq: rsp = IsaRegs* */
+    emit_bytes(&p, (const uint8_t[]){0x48, 0xb8}, 2);               /* mov rax, &hits[i] */
+    emit_u64(&p, (uint64_t)(uintptr_t)hit);
+    emit_bytes(&p, (const uint8_t[]){0x48, 0xff, 0x00}, 3);         /* inc qword [rax] */
+    emit_bytes(&p, (const uint8_t[]){0x48, 0x89, 0xe5}, 3);         /* mov rbp, rsp */
+    emit_bytes(&p, (const uint8_t[]){0x48, 0x83, 0xe4, 0xf0}, 4);   /* and rsp, -16 */
+    emit_bytes(&p, (const uint8_t[]){0x48, 0xbf}, 2);               /* mov rdi, site */
+    emit_u64(&p, (uint64_t)(uintptr_t)s);
+    emit_bytes(&p, (const uint8_t[]){0x48, 0x89, 0xee}, 3);         /* mov rsi, rbp */
+    emit_bytes(&p, (const uint8_t[]){0x48, 0x8d, 0x95}, 3);         /* lea rdx,[rbp+0x88]: the ymm area */
+    emit_u32(&p, FP_YMM_AT + 8);
+    emit_bytes(&p, (const uint8_t[]){0x48, 0xb8}, 2);               /* mov rax, isa_emulate_fp */
+    emit_u64(&p, (uint64_t)(uintptr_t)isa_emulate_fp);
+    emit_bytes(&p, (const uint8_t[]){0xff, 0xd0}, 2);               /* call rax */
+    emit_bytes(&p, (const uint8_t[]){0x48, 0x89, 0xec}, 3);         /* mov rsp, rbp */
+    for (int reg = 0; reg < 16; reg++)
+        emit_ymm_op(&p, reg, 0, FP_YMM_AT + 8u + 32u * (unsigned)reg);
+    emit_u8(&p, 0x9d);                                              /* popfq */
+    for (int reg = 0; reg < 16; reg++)
+        if (reg != 4) emit_mov_load(&p, reg, (uint8_t)(8 * reg));
+    emit_bytes(&p, lea_rsp_up, sizeof lea_rsp_up);
+    const unsigned char *back = image + s->offset + s->length;
+    if (s->mode == ISA_MODE_JMP_RELOCATE) {
+        emit_bytes(&p, s->relocated, s->relocated_length);
+        back = image + s->offset + s->length + s->relocated_length;
+    }
+    int32_t rel;
+    if (!rel32_to(at + (p - code) + JMP_BYTES, back, &rel)) return 0;
+    emit_u8(&p, 0xe9);
+    emit_u32(&p, (uint32_t)rel);
+    return (size_t)(p - code);
+}
+
 /* Writes the stub for `s` into `code` (laid out to run at `at`). Returns its size, or 0 when the
  * jmp back is out of rel32 range. */
 static size_t emit_stub(unsigned char *code, const unsigned char *at, const IsaSite *s, uint64_t *hit,
@@ -186,6 +262,7 @@ static size_t emit_stub(unsigned char *code, const unsigned char *at, const IsaS
     static const uint8_t lea_rsp_down[] = {0x48, 0x8d, 0xa4, 0x24, 0x00, 0xff, 0xff, 0xff};   /* lea rsp,[rsp-0x100] */
     static const uint8_t lea_rax_rsp_up[] = {0x48, 0x8d, 0x84, 0x24, 0x00, 0x01, 0x00, 0x00}; /* lea rax,[rsp+0x100] */
     static const uint8_t lea_rsp_up[] = {0x48, 0x8d, 0xa4, 0x24, 0x00, 0x01, 0x00, 0x00};     /* lea rsp,[rsp+0x100] */
+    if (ISA_IS_FP(s->kind)) return emit_fp_stub(code, at, s, hit, image);
     unsigned char *p = code;
     emit_bytes(&p, lea_rsp_down, sizeof lea_rsp_down);
     for (int reg = 0; reg < 16; reg++)
@@ -212,7 +289,7 @@ static size_t emit_stub(unsigned char *code, const unsigned char *at, const IsaS
     const unsigned char *back = image + s->offset + s->length;
     if (s->mode == ISA_MODE_JMP_RELOCATE) {
         emit_bytes(&p, s->relocated, s->relocated_length);
-        back = image + s->offset + 4 + s->relocated_length;
+        back = image + s->offset + s->length + s->relocated_length;
     }
     int32_t rel;
     if (!rel32_to(at + (p - code) + JMP_BYTES, back, &rel)) return 0;
@@ -230,7 +307,9 @@ static void patch_site(unsigned char *site, const IsaSite *s, int32_t rel) {
     unsigned char *p = site;
     emit_u8(&p, 0xe9);
     emit_u32(&p, (uint32_t)rel);
-    size_t covered = s->mode == ISA_MODE_JMP_RELOCATE ? 4u + s->relocated_length : s->length;
+    /* The jmp covers the site plus, for a relocated site, the first bytes of the next instruction
+     * (the stub re-executes the whole of it). */
+    size_t covered = s->mode == ISA_MODE_JMP_RELOCATE ? (size_t)s->length + s->relocated_length : s->length;
     memset(p, 0x90, covered - JMP_BYTES);
 }
 
@@ -252,11 +331,25 @@ IsaReport isa_rewrite_apply(IsaTable *t, unsigned char *image, unsigned char *st
             report.skipped++;
             continue;
         }
-        if (s->mode == ISA_MODE_JMP_RELOCATE && memcmp(site + 4, s->relocated, s->relocated_length) != 0) {
+        if (ISA_IS_FP(s->kind) && s->mode == ISA_MODE_INT3) {
+            /* The generator never emits this (a 4-byte FP site is dropped instead); the int3 path
+             * carries no FP state, so it cannot run the FP helper. */
+            fprintf(stderr, "ISA: site 0x%llx %s skipped: int3 stubs carry no FP state\n",
+                    (unsigned long long)s->offset, isa_kind_name(s->kind));
+            report.skipped++;
+            continue;
+        }
+        if (s->mode == ISA_MODE_JMP_RELOCATE && memcmp(site + s->length, s->relocated, s->relocated_length) != 0) {
             /* A patch or hook changed the instruction the jmp would cover: the stub would run the old copy. */
             fprintf(stderr, "ISA: site 0x%llx %s: next instruction changed, int3 fallback\n",
                     (unsigned long long)s->offset, isa_kind_name(s->kind));
             t->sites[i].mode = ISA_MODE_INT3;
+            if (ISA_IS_FP(s->kind)) {
+                fprintf(stderr, "ISA: site 0x%llx %s skipped: int3 stubs carry no FP state\n",
+                        (unsigned long long)s->offset, isa_kind_name(s->kind));
+                report.skipped++;
+                continue;
+            }
         }
         if (s->mode == ISA_MODE_INT3) {
             patch_site(site, s, 0);
@@ -274,8 +367,8 @@ IsaReport isa_rewrite_apply(IsaTable *t, unsigned char *image, unsigned char *st
             continue;
         }
         if (size > ISA_STUB_BYTES) {
-            fprintf(stderr, "ISA: stub for site 0x%llx exceeds 256 bytes, site skipped\n",
-                    (unsigned long long)s->offset);
+            fprintf(stderr, "ISA: stub for site 0x%llx exceeds %d bytes, site skipped\n",
+                    (unsigned long long)s->offset, ISA_STUB_BYTES);
             report.skipped++;
             continue;
         }
@@ -284,6 +377,7 @@ IsaReport isa_rewrite_apply(IsaTable *t, unsigned char *image, unsigned char *st
         if (s->mode == ISA_MODE_JMP) report.jmp++;
         else report.relocated++;
         report.rewritten++;
+        if (ISA_IS_FP(s->kind)) report.fp++;
     }
     return report;
 }
@@ -314,8 +408,10 @@ int isa_rewrite_site_of_stub(const IsaTable *t, uintptr_t rip) {
 }
 
 const char *isa_kind_name(uint8_t kind) {
-    static const char *const names[] = {"?",     "movbe", "movbe",  "lzcnt", "tzcnt",     "andn",
-                                        "bextr", "blsi",  "blsmsk", "blsr",  "vcvtph2ps", "vcvtps2ph"};
+    static const char *const names[] = {"?",     "movbe",  "movbe",   "lzcnt", "tzcnt",     "andn",
+                                        "bextr", "blsi",   "blsmsk",  "blsr",  "vcvtph2ps", "vcvtps2ph",
+                                        "rcpps", "rcpss",  "rsqrtps", "rsqrtss", "vrcpps", "vrcpss",
+                                        "vrsqrtps", "vrsqrtss", "vrcpps256", "vrsqrtps256"};
     return kind < sizeof names / sizeof names[0] ? names[kind] : "?";
 }
 

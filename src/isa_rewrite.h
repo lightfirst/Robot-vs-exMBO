@@ -16,9 +16,12 @@ typedef struct {
     uint64_t image_size; uint8_t sha256[32];
     unsigned char *image, *stubs;        /* set by isa_rewrite_apply */
 } IsaTable;
-/* rewritten = jmp + relocated + int3; skipped and unsupported_needed are outside it. */
-typedef struct { uint32_t rewritten, jmp, relocated, int3, skipped, unsupported_needed; } IsaReport;
-enum { ISA_STUB_BYTES = 256 };
+/* rewritten = jmp + relocated + int3; skipped and unsupported_needed are outside it.
+ * fp counts the rsqrt/rcp sites rewritten for CPU independence (CPU_SET_DET). */
+typedef struct { uint32_t rewritten, jmp, relocated, int3, skipped, unsupported_needed, fp; } IsaReport;
+/* The FP stubs also save ymm0-15 (16 vmovups each way with disp32) and take a third argument, so
+ * they are much larger than the integer ones (570 bytes worst case). */
+enum { ISA_STUB_BYTES = 640 };
 
 /* Parses a G3ISA1 file (spec 4.4). NULL and one stderr line ("ISA: <reason>") when invalid. */
 IsaTable *isa_table_load(const char *path);
