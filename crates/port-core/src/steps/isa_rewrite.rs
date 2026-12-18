@@ -264,7 +264,7 @@ fn scan_segment(code: &[u8], address: u64) -> Result<(Vec<Site>, usize)> {
             // The jmp needs five bytes: the site plus at least the first bytes of the next
             // instruction, whose whole bytes the stub re-executes.
             if is_plain(&instruction, end)
-                && instruction.len() as usize + sites[index].length as usize >= 5
+                && instruction.len() + sites[index].length as usize >= 5
             {
                 let start = (instruction.ip() - address) as usize;
                 let finish = (instruction.next_ip() - address) as usize;
