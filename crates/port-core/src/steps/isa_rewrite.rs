@@ -134,7 +134,7 @@ fn padded(bytes: &[u8]) -> [u8; 15] {
 fn site_of(instruction: &iced_x86::Instruction, mut kind: u8, original: &[u8]) -> Option<Site> {
     let mut registers = [NO_REG; 3];
     let mut memory_slot = 0u8;
-    let mut width = 0u8;
+    let mut width = 0usize;
     for index in 0..instruction.op_count() {
         match instruction.op_kind(index) {
             OpKind::Register => {
@@ -143,7 +143,7 @@ fn site_of(instruction: &iced_x86::Instruction, mut kind: u8, original: &[u8]) -
                     registers[index as usize] = register_number(register);
                 }
                 if width == 0 {
-                    width = (register.size() * 8) as u8;
+                    width = register.size() * 8;
                 }
             }
             OpKind::Memory => memory_slot = if index == 0 { 1 } else { 2 },
@@ -212,7 +212,7 @@ fn site_of(instruction: &iced_x86::Instruction, mut kind: u8, original: &[u8]) -
         offset: instruction.ip(),
         length: instruction.len() as u8,
         kind,
-        width,
+        width: width as u8,
         mode,
         dst: registers[0],
         src1: registers[1],
