@@ -470,14 +470,13 @@ mod tests {
     use super::*;
     use std::fs::File;
 
-    #[test]
-    fn summary_names_the_sets_in_the_python_order() {
-        let site = |kind| Site {
+    fn site_with(kind: u8, mode: u8) -> Site {
+        Site {
             offset: 0,
             length: 4,
             kind,
             width: 0,
-            mode: MODE_JMP,
+            mode,
             dst: 0,
             src1: 0,
             src2: 0,
@@ -490,9 +489,122 @@ mod tests {
             original: [0; 15],
             relocated: [0; 15],
             relocated_len: 0,
-        };
-        let text = summary(&[site(KIND_LZCNT), site(KIND_ANDN), site(KIND_BLSR)], 0);
+        }
+    }
+
+    #[test]
+    fn summary_names_the_sets_in_the_python_order() {
+        let text = summary(
+            &[
+                site_with(KIND_LZCNT, MODE_JMP),
+                site_with(KIND_ANDN, MODE_JMP),
+                site_with(KIND_BLSR, MODE_JMP),
+            ],
+            0,
+        );
         assert!(text.starts_with("ISA: 3 sites (MOVBE 0, BMI1 2, LZCNT 1, F16C 0);"));
+    }
+
+    #[test]
+    fn summary_counts_fp_sites_and_skipped_encodings() {
+        let text = summary(
+            &[
+                site_with(KIND_LZCNT, MODE_JMP),
+                site_with(KIND_RCPPS, MODE_JMP),
+                site_with(KIND_VRSQRTPS_YMM, MODE_JMP),
+            ],
+            3,
+        );
+        assert_eq!(
+            text,
+            "ISA: 3 sites (MOVBE 0, BMI1 0, LZCNT 1, F16C 0); 0 relocated, 0 int3, 0 unsupported; \
+             2 fp sites patched, 3 fp encodings skipped"
+        );
+    }
+
+    #[test]
+    fn fp_estimate_sites_match_the_python_scanner() {
+        // vmovups xmm0,[rdi] ; vrsqrtps xmm1,xmm0 ; vmovups [rsi],xmm1 ; ret
+        let code = [
+            0xc5, 0xf8, 0x10, 0x07, 0xc5, 0xf8, 0x52, 0xc8, 0xc5, 0xf8, 0x11, 0x0e, 0xc3,
+        ];
+        let (sites, skipped) = scan_segment(&code, 0x1000).unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(sites.len(), 1);
+        let site = &sites[0];
+        assert_eq!(
+            (site.offset, site.length, site.kind, site.width, site.mode),
+            (0x1004, 4, KIND_VRSQRTPS, 128, MODE_JMP_RELOCATE)
+        );
+        assert_eq!(
+            (site.dst, site.src1, site.src2, site.mem_slot),
+            (1, 0, NO_REG, 0)
+        );
+        assert_eq!(site.relocated_len, 4);
+        assert_eq!(&site.relocated[..4], &[0xc5, 0xf8, 0x11, 0x0e]);
+    }
+
+    #[test]
+    fn fp_ymm_and_vex_scalar_operands_match_the_python_scanner() {
+        // vrsqrtps ymm1, ymm1 ; nop: dst == src, 256-bit kind widened from the register size.
+        let (sites, skipped) = scan_segment(&[0xc5, 0xfc, 0x52, 0xc9, 0x90], 0).unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(
+            (
+                sites[0].kind,
+                sites[0].width,
+                sites[0].mode,
+                sites[0].relocated_len
+            ),
+            (KIND_VRSQRTPS_YMM, 128, MODE_JMP_RELOCATE, 1)
+        );
+        // vrcpss xmm4, xmm2, xmm3 ; nop: the value is the third operand.
+        let (sites, skipped) = scan_segment(&[0xc5, 0xea, 0x53, 0xe3, 0x90], 0).unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(
+            (
+                sites[0].kind,
+                sites[0].mode,
+                sites[0].dst,
+                sites[0].src1,
+                sites[0].src2,
+                sites[0].mem_slot
+            ),
+            (KIND_VRCPSS, MODE_JMP_RELOCATE, 4, 2, 3, 0)
+        );
+        // vrcpss xmm4, xmm2, [rdi+0x10] ; ret: memory is operand 3, so src2 stays NO_REG.
+        let (sites, skipped) = scan_segment(&[0xc5, 0xea, 0x53, 0x67, 0x10, 0xc3], 0).unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(
+            (
+                sites[0].kind,
+                sites[0].mode,
+                sites[0].dst,
+                sites[0].src1,
+                sites[0].src2,
+                sites[0].mem_slot,
+                sites[0].base,
+                sites[0].disp
+            ),
+            (KIND_VRCPSS, MODE_JMP, 4, 2, NO_REG, 2, 7, 0x10)
+        );
+    }
+
+    #[test]
+    fn fp_sites_that_cannot_be_patched_are_skipped_and_counted() {
+        // rsqrtps xmm1, xmm0 (3 bytes) + nop: no 5-byte jmp fits.
+        let (sites, skipped) = scan_segment(&[0x0f, 0x52, 0xc8, 0x90, 0xc3], 0).unwrap();
+        assert_eq!((skipped, sites.len()), (1, 0));
+        // Segment override: left as it is, not an UNSUPPORTED record.
+        let (sites, skipped) = scan_segment(&[0x3e, 0xc5, 0xf8, 0x52, 0xc8, 0xc3], 0).unwrap();
+        assert_eq!((skipped, sites.len()), (1, 0));
+        // rsqrtps xmm1, xmm0 + mov eax, ecx (2 bytes): relocates both bytes.
+        let (sites, skipped) = scan_segment(&[0x0f, 0x52, 0xc8, 0x89, 0xc8, 0xc3], 0).unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(
+            (sites[0].length, sites[0].mode, sites[0].relocated_len),
+            (3, MODE_JMP_RELOCATE, 2)
+        );
     }
 
     /// A minimal G3PROBE5 with one executable zero segment.

@@ -341,6 +341,8 @@ if (WIN32)
         ../packaging/windows/exmbo.rc)
     # redzone.cpp: Zydis decodes the game's functions, xbyak writes the trampolines.
     set_source_files_properties(../src/redzone.cpp ../src/crash_handler_cpp.cpp ${EXMBO_NGS2} PROPERTIES COMPILE_OPTIONS "-std=c++20")
+    # isa_emulate_fp: keep sqrtf a single sqrtss with no errno path, as build.sh passes.
+    set_source_files_properties(../src/isa_emulate_fp.c PROPERTIES COMPILE_OPTIONS "-fno-math-errno")
     set_source_files_properties(${EXMBO_NGS2} PROPERTIES INCLUDE_DIRECTORIES
         "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/LibAtrac9/C/src")
     set_target_properties(exmbo PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)

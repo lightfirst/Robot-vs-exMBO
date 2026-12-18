@@ -92,12 +92,15 @@ done
 
 "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -mgeneral-regs-only \
     -c src/isa_emulate.c -o "$o/isa_emulate.o"
+# isa_emulate_fp needs SSE and a single sqrtss per rsqrt (no errno path), like build.sh.
+"$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -fno-math-errno \
+    -c src/isa_emulate_fp.c -o "$o/isa_emulate_fp.o"
 
 libs="vulkan sdl3 libavcodec libavutil libswscale"
 "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -no-pie \
     $(pkg-config --cflags $libs) -I. -Isrc \
     src/probe.c src/crash_handler.c src/runtime*.c src/cpu_check.c src/env_compat.c src/vulkan_smoke.c \
-    "$o/isa_emulate.o" src/isa_rewrite.c "$o"/ngs2/*.o "$o/libatrac9.a" \
+    "$o/isa_emulate.o" "$o/isa_emulate_fp.o" src/isa_rewrite.c "$o"/ngs2/*.o "$o/libatrac9.a" \
     -lstdc++ -lm -L"$o/gpu" -lexmbogpu \
     -Wl,-rpath,'$ORIGIN/gpu' -rdynamic \
     $(pkg-config --libs $libs) -o "$o/exmbo"

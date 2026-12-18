@@ -43,7 +43,9 @@ int isa_rewrite_site_of_stub(const IsaTable *t, uintptr_t rip);
 /* "ISA: most executed sites:" then up to 10 lines "  0x<offset> <mnemonic> <hits>" (hits > 0 only),
  * descending hits, ties by ascending offset. */
 void isa_rewrite_report(const IsaTable *t, FILE *out);
-/* "movbe", "lzcnt", "tzcnt", "andn", "bextr", "blsi", "blsmsk", "blsr", "vcvtph2ps", "vcvtps2ph"; "?" otherwise. */
+/* "movbe", "lzcnt", "tzcnt", "andn", "bextr", "blsi", "blsmsk", "blsr", "vcvtph2ps", "vcvtps2ph",
+ * "rcpps", "rcpss", "rsqrtps", "rsqrtss", "vrcpps", "vrcpss", "vrsqrtps", "vrsqrtss", "vrcpps256",
+ * "vrsqrtps256"; "?" otherwise. */
 const char *isa_kind_name(uint8_t kind);
 
 #endif

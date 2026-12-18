@@ -289,7 +289,7 @@ if [[ ${1:-} == --test ]]; then
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -mbmi -mlzcnt -mmovbe -I. -Isrc tests/test_isa_emulate.c $OUT/isa_emulate.o -o $OUT/isa-emulate-test
     $OUT/isa-emulate-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -c src/isa_rewrite.c -I. -Isrc -o $OUT/isa_rewrite.o
-    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -mbmi -mlzcnt -I. -Isrc tests/test_isa_stub.c $OUT/isa_rewrite.o $OUT/isa_emulate.o $OUT/isa_emulate_fp.o -o $OUT/isa-stub-test
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -fno-math-errno -mbmi -mlzcnt -I. -Isrc tests/test_isa_stub.c $OUT/isa_rewrite.o $OUT/isa_emulate.o $OUT/isa_emulate_fp.o -o $OUT/isa-stub-test
     $OUT/isa-stub-test tests/data/isa_fixture.bin
     ninja -C $OUT/gpu settings-keep-test >> $OUT/gpu-build.log 2>&1 && (cd "$OUT" && gpu/settings-keep-test)
     ninja -C $OUT/gpu no-msaa-test >> $OUT/gpu-build.log 2>&1 && $OUT/gpu/no-msaa-test

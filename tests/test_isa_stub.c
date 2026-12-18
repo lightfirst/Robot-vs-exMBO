@@ -44,7 +44,11 @@ enum { ANDN_AT = 0x0e0 };
  * F4: vmovups xmm2,[rdi] ; vrcpss xmm4,xmm2,[rdi+16] ; ...                 -> 5-byte JMP site (3 operands)
  * F5: vmovups xmm0,[rdi] ; rsqrtps xmm1,xmm0 ; mov eax,ecx ; ...           -> 3-byte RELOCATE site
  * F6: vmovups ymm2,[rdi] ; vmovups ymm3,[rdi+32] ; vrcpps xmm3,xmm2 ; ...  -> 4-byte RELOCATE site
- *     whose VEX.128 result also zeroes ymm3's upper half. */
+ *     whose VEX.128 result also zeroes ymm3's upper half.
+ * F7: vmovups xmm2,[rdi+16] ; vmovups ymm4,[rdi] ; vrcpss xmm4,xmm2,[rdi+32] ; vmovups [rsi],ymm4 ; ...
+ *     -> 5-byte JMP site whose VEX scalar result also zeroes ymm4's upper half.
+ * F8: mov rax,marker ; mov [rsp-0x70],rax ; rcpss xmm3,[rdi+16] ; mov rdx,[rsp-0x70] ; mov [rsi],rdx ;
+ *     vmovups [rsi+8],xmm3 ; ret -> 5-byte JMP site; [rsp-0x70] is in the guest's red zone. */
 static const uint8_t F1_CODE[] = {0xc5, 0xf8, 0x10, 0x07, 0xc5, 0xf8, 0x52, 0xc8, 0xc5, 0xf8, 0x11, 0x0e, 0xc3};
 static const uint8_t F2_CODE[] = {0xc5, 0xfc, 0x10, 0x0f, 0xc5, 0xfc, 0x52, 0xc9, 0xc5, 0xfc, 0x11, 0x0e,
                                   0xc5, 0xf8, 0x77, 0xc3};
@@ -53,7 +57,13 @@ static const uint8_t F4_CODE[] = {0xc5, 0xf8, 0x10, 0x17, 0xc5, 0xea, 0x53, 0x67
 static const uint8_t F5_CODE[] = {0xc5, 0xf8, 0x10, 0x07, 0x0f, 0x52, 0xc8, 0x89, 0xc8, 0xc5, 0xf8, 0x11, 0x0e, 0xc3};
 static const uint8_t F6_CODE[] = {0xc5, 0xfc, 0x10, 0x17, 0xc5, 0xfc, 0x10, 0x5f, 0x20, 0xc5, 0xf8, 0x53, 0xda,
                                   0xc5, 0xfc, 0x11, 0x1e, 0xc5, 0xf8, 0x77, 0xc3};
-enum { F1_AT = 0x140, F2_AT = 0x180, F3_AT = 0x1c0, F4_AT = 0x200, F5_AT = 0x240, F6_AT = 0x280 };
+static const uint8_t F7_CODE[] = {0xc5, 0xf8, 0x10, 0x57, 0x10, 0xc5, 0xfc, 0x10, 0x27, 0xc5, 0xea, 0x53, 0x67,
+                                  0x20, 0xc5, 0xfc, 0x11, 0x26, 0xc5, 0xf8, 0x77, 0xc3};
+static const uint8_t F8_CODE[] = {0x48, 0xb8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x48, 0x89, 0x44,
+                                  0x24, 0x90, 0xf3, 0x0f, 0x53, 0x5f, 0x10, 0x48, 0x8b, 0x54, 0x24, 0x90, 0x48,
+                                  0x89, 0x16, 0xc5, 0xf8, 0x11, 0x5e, 0x08, 0xc3};
+enum { F1_AT = 0x140, F2_AT = 0x180, F3_AT = 0x1c0, F4_AT = 0x200, F5_AT = 0x240, F6_AT = 0x280,
+       F7_AT = 0x2c0, F8_AT = 0x300 };
 
 static unsigned char *region, *image, *stubs;
 static unsigned char pristine[PAGE];
@@ -332,6 +342,45 @@ static void test_fp_vex128_zeroes_upper(void) {
     for (int i = 0; i < 4; i++) assert(bits(out[i]) == bits(1.0f / in[i]));
     /* VEX.128 semantics: the destination's ymm upper half is zeroed. */
     for (int i = 4; i < 8; i++) assert(bits(out[i]) == 0);
+}
+
+static void test_fp_vex_scalar_zeroes_upper(void) {
+    reset_region();
+    IsaSite s = fp_site(F7_AT + 9, 5, ISA_VRCPSS, ISA_MODE_JMP, 128, 4, 2, ISA_NO_REG,
+                        ISA_MEM_SRC, 7, 0x20, NULL, 0);
+    IsaTable *t = table_of(&s, 1);
+    IsaReport r = isa_rewrite_apply(t, image, stubs, 0xffffffffu);
+    assert(r.rewritten == 1 && r.jmp == 1 && r.fp == 1);
+    struct { float src[4]; float pattern[4]; float value; } in = {
+        {1.0f, 4.0f, 9.0f, 16.0f}, {1.25f, -2.5f, 3.75f, -4.25f}, 4.0f};
+    float out[8] = {0};
+    Snippet f7 = (Snippet)(void *)(image + F7_AT);
+    f7((uint64_t)(uintptr_t)&in, (uint64_t *)(uintptr_t)out);
+    assert(bits(out[0]) == bits(1.0f / in.value));
+    /* A VEX scalar form takes bits 127:32 from operand 2 and zeroes the ymm upper half, which
+     * the vmovups ymm4,[rdi] before the site had filled with the input floats. */
+    assert(bits(out[1]) == bits(in.pattern[1]));
+    assert(bits(out[2]) == bits(in.pattern[2]));
+    assert(bits(out[3]) == bits(in.pattern[3]));
+    for (int i = 4; i < 8; i++) assert(bits(out[i]) == 0);
+}
+
+static void test_fp_red_zone_preserved(void) {
+    reset_region();
+    IsaSite s = fp_site(F8_AT + 15, 5, ISA_RCPSS, ISA_MODE_JMP, 128, 3, ISA_NO_REG, ISA_NO_REG,
+                        ISA_MEM_SRC, 7, 16, NULL, 0);
+    IsaTable *t = table_of(&s, 1);
+    IsaReport r = isa_rewrite_apply(t, image, stubs, 0xffffffffu);
+    assert(r.rewritten == 1 && r.jmp == 1 && r.fp == 1);
+    struct { float pad[4]; float value; } in = {{1.0f, 2.0f, 3.0f, 4.0f}, 4.0f};
+    struct { uint64_t marker; float value[4]; } out = {0, {0}};
+    Snippet f8 = (Snippet)(void *)(image + F8_AT);
+    f8((uint64_t)(uintptr_t)&in, (uint64_t *)(uintptr_t)&out);
+    /* [rsp-0x70] is inside the guest's 128-byte red zone: the FP stub's frame must stay below
+     * it, as the integer stub's does. */
+    assert(out.marker == 0x1122334455667788ull);
+    assert(bits(out.value[0]) == bits(1.0f / in.value));
+    assert(t->hits[0] == 1);
 }
 
 #define YMM_LOAD(n) "vmovups " #n "*32(%%rbx), %%ymm" #n "\n\t"
@@ -652,6 +701,8 @@ int main(int argc, char **argv) {
     memcpy(pristine + F4_AT, F4_CODE, sizeof F4_CODE);
     memcpy(pristine + F5_AT, F5_CODE, sizeof F5_CODE);
     memcpy(pristine + F6_AT, F6_CODE, sizeof F6_CODE);
+    memcpy(pristine + F7_AT, F7_CODE, sizeof F7_CODE);
+    memcpy(pristine + F8_AT, F8_CODE, sizeof F8_CODE);
     test_jmp_site();
     test_relocated_site();
     test_adjacent_sites();
@@ -662,6 +713,8 @@ int main(int argc, char **argv) {
     test_fp_vrcpss_three_operand();
     test_fp_three_byte_site_relocates();
     test_fp_vex128_zeroes_upper();
+    test_fp_vex_scalar_zeroes_upper();
+    test_fp_red_zone_preserved();
     test_fp_state_preserved();
     test_sets_filter();
     test_skipped_when_bytes_differ();
