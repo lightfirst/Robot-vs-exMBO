@@ -1,5 +1,6 @@
 Windows build of Robot vs exMBO v0.8.0-rc12 with the fork's fixes:
 
+- Online determinism: rewrite the approximate reciprocal and reciprocal-square-root instructions (`rcpss`/`rcpps`/`rsqrtss`/`rsqrtps` and their VEX, 128/256-bit forms) into exact `1.0f / x` and `1.0f / sqrtf(x)` stubs at load time, so Intel and AMD CPUs produce identical results during lockstep online play. Set `EXMBO_FP_DETERMINIZE=0` to disable the rewrite.
 - Launcher: keep the Home Player name and profile 1 in `profiles.txt` in sync both ways (Home edits update profile 1, profile 1 renames update Home); the saved Home name is applied on startup. `run.py` also syncs the Home name into profile 1 before `exmbo` starts, so the game shows the launcher's player name.
 - Launcher: create the missing 2 MiB zero `user/savedata/<profile>/<TITLE_ID>/sce_sdmemory/memory.dat` before launching for every profile in `profiles.txt`, avoiding the first-run black screen after the save dialog. Existing saves are never overwritten and other titles are left alone.
 - np_matching2: queue peer handshakes instead of blocking the ShadNet reader thread, so `RequestSignalingInfosDetailed` no longer times out on room joins / ranked searches.
