@@ -336,7 +336,8 @@ if (WIN32)
     target_compile_options(atrac9 PRIVATE -w)
     set_target_properties(atrac9 PROPERTIES C_STANDARD 99 INTERPROCEDURAL_OPTIMIZATION OFF)
     add_executable(exmbo ../src/probe.c ../src/crash_handler.c ../src/crash_handler_cpp.cpp ${EXMBO_RUNTIME} ../src/compat_win.c ../src/cpu_check.c ../src/env_compat.c ../src/vulkan_smoke.c
-        ../src/isa_rewrite.c ../src/isa_emulate.c ../src/redzone.cpp ${EXMBO_NGS2}
+        ../src/isa_rewrite.c ../src/isa_emulate.c ../src/isa_emulate_fp.c ../src/redzone.cpp ${EXMBO_NGS2}
+    # isa_emulate_fp needs SSE for the exact rsqrt/rcp replacements; no -mgeneral-regs-only here.
         ../packaging/windows/exmbo.rc)
     # redzone.cpp: Zydis decodes the game's functions, xbyak writes the trampolines.
     set_source_files_properties(../src/redzone.cpp ../src/crash_handler_cpp.cpp ${EXMBO_NGS2} PROPERTIES COMPILE_OPTIONS "-std=c++20")
@@ -397,7 +398,8 @@ if (WIN32)
     target_compile_options(isa-emulate-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
     target_include_directories(isa-emulate-test PRIVATE .. ../src)
     # Stubs and patched sites run for real in an RWX region; the fixture path is the first argument.
-    add_executable(isa-stub-test EXCLUDE_FROM_ALL ../tests/test_isa_stub.c ../src/isa_rewrite.c ../src/isa_emulate.c)
+    add_executable(isa-stub-test EXCLUDE_FROM_ALL ../tests/test_isa_stub.c ../src/isa_rewrite.c ../src/isa_emulate.c ../src/isa_emulate_fp.c)
+    target_compile_options(isa-stub-test PRIVATE -fno-math-errno)
     set_source_files_properties(../tests/test_isa_stub.c PROPERTIES COMPILE_OPTIONS "-mbmi;-mlzcnt")
     set_target_properties(isa-stub-test PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
     target_compile_options(isa-stub-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)

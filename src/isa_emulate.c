@@ -8,7 +8,7 @@ static uint64_t width_mask(const IsaSite *site) {
     return site->width == 64 ? ~0ull : (1ull << site->width) - 1;
 }
 
-static unsigned char *effective_address(const IsaSite *site, const IsaRegs *regs) {
+unsigned char *isa_effective_address(const IsaSite *site, const IsaRegs *regs) {
     if (site->mem_flags & ISA_MEM_RIP_RELATIVE) return isa_image + site->disp;
     uint64_t address = (uint64_t)site->disp;
     if (site->base != ISA_NO_REG) address += regs->gpr[site->base];
@@ -18,7 +18,7 @@ static unsigned char *effective_address(const IsaSite *site, const IsaRegs *regs
 
 /* Unaligned accesses are valid on x86; the constant-size copies inline to plain moves. */
 static uint64_t load(const IsaSite *site, const IsaRegs *regs) {
-    unsigned char *at = effective_address(site, regs);
+    unsigned char *at = isa_effective_address(site, regs);
     if (site->width == 16) { uint16_t v; __builtin_memcpy(&v, at, 2); return v; }
     if (site->width == 32) { uint32_t v; __builtin_memcpy(&v, at, 4); return v; }
     uint64_t v;
@@ -27,7 +27,7 @@ static uint64_t load(const IsaSite *site, const IsaRegs *regs) {
 }
 
 static void store(const IsaSite *site, const IsaRegs *regs, uint64_t value) {
-    unsigned char *at = effective_address(site, regs);
+    unsigned char *at = isa_effective_address(site, regs);
     if (site->width == 16) { uint16_t v = (uint16_t)value; __builtin_memcpy(at, &v, 2); }
     else if (site->width == 32) { uint32_t v = (uint32_t)value; __builtin_memcpy(at, &v, 4); }
     else __builtin_memcpy(at, &value, 8);

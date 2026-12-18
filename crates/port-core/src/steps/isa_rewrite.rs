@@ -26,6 +26,16 @@ const KIND_BLSMSK: u8 = 8;
 const KIND_BLSR: u8 = 9;
 const KIND_VCVTPH2PS: u8 = 10;
 const KIND_VCVTPS2PH: u8 = 11;
+const KIND_RCPPS: u8 = 12;
+const KIND_RCPSS: u8 = 13;
+const KIND_RSQRTPS: u8 = 14;
+const KIND_RSQRTSS: u8 = 15;
+const KIND_VRCPPS: u8 = 16;
+const KIND_VRCPSS: u8 = 17;
+const KIND_VRSQRTPS: u8 = 18;
+const KIND_VRSQRTSS: u8 = 19;
+const KIND_VRCPPS_YMM: u8 = 20;
+const KIND_VRSQRTPS_YMM: u8 = 21;
 const MODE_JMP: u8 = 0;
 const MODE_JMP_RELOCATE: u8 = 1;
 const MODE_INT3: u8 = 2;
@@ -71,8 +81,23 @@ fn kind_of(instruction: &iced_x86::Instruction) -> Option<u8> {
         Mnemonic::Blsr => KIND_BLSR,
         Mnemonic::Vcvtph2ps => KIND_VCVTPH2PS,
         Mnemonic::Vcvtps2ph => KIND_VCVTPS2PH,
+        Mnemonic::Rcpps => KIND_RCPPS,
+        Mnemonic::Rcpss => KIND_RCPSS,
+        Mnemonic::Rsqrtps => KIND_RSQRTPS,
+        Mnemonic::Rsqrtss => KIND_RSQRTSS,
+        Mnemonic::Vrcpps => KIND_VRCPPS,
+        Mnemonic::Vrcpss => KIND_VRCPSS,
+        Mnemonic::Vrsqrtps => KIND_VRSQRTPS,
+        Mnemonic::Vrsqrtss => KIND_VRSQRTSS,
         _ => return None,
     })
+}
+
+/// The approximate reciprocal instructions (CPU_SET_DET in the loader): not correctly rounded, and
+/// Intel and AMD give different results for the same input, which desyncs lockstep online play.
+/// The *_YMM kinds are the 256-bit packed forms: the record's width byte cannot hold 256.
+fn is_fp(kind: u8) -> bool {
+    (KIND_RCPPS..=KIND_VRSQRTPS_YMM).contains(&kind)
 }
 
 fn set_of(kind: u8) -> &'static str {
@@ -81,6 +106,9 @@ fn set_of(kind: u8) -> &'static str {
         KIND_LZCNT => "LZCNT",
         KIND_TZCNT | KIND_ANDN | KIND_BEXTR | KIND_BLSI | KIND_BLSMSK | KIND_BLSR => "BMI1",
         KIND_VCVTPH2PS | KIND_VCVTPS2PH => "F16C",
+        KIND_RCPPS | KIND_RCPSS | KIND_RSQRTPS | KIND_RSQRTSS
+        | KIND_VRCPPS | KIND_VRCPSS | KIND_VRSQRTPS | KIND_VRSQRTSS
+        | KIND_VRCPPS_YMM | KIND_VRSQRTPS_YMM => "DET",
         _ => "",
     }
 }
@@ -100,7 +128,10 @@ fn padded(bytes: &[u8]) -> [u8; 15] {
     out
 }
 
-fn site_of(instruction: &iced_x86::Instruction, kind: u8, original: &[u8]) -> Site {
+/// Operands in order fill dst, src1, src2; the memory operand leaves its slot NO_REG. FP sites the
+/// stubs cannot run (segment override, LOCK, 32-bit addressing) return None: the instruction stays
+/// as it is rather than getting an UNSUPPORTED record that stops the game.
+fn site_of(instruction: &iced_x86::Instruction, mut kind: u8, original: &[u8]) -> Option<Site> {
     let mut registers = [NO_REG; 3];
     let mut memory_slot = 0u8;
     let mut width = 0u8;
@@ -119,21 +150,32 @@ fn site_of(instruction: &iced_x86::Instruction, kind: u8, original: &[u8]) -> Si
             _ => {}
         }
     }
-    if set_of(kind) == "F16C" {
+    if is_fp(kind) {
+        if kind == KIND_VRCPPS || kind == KIND_VRSQRTPS {
+            if width == 256 {
+                kind = if kind == KIND_VRCPPS { KIND_VRCPPS_YMM } else { KIND_VRSQRTPS_YMM };
+            }
+            width = 128;
+        }
+    } else if set_of(kind) == "F16C" {
         width = 0;
+    }
+    let mut bad_addressing = instruction.segment_prefix() != Register::None
+        || instruction.has_lock_prefix();
+    if memory_slot != 0 {
+        bad_addressing |= [instruction.memory_base(), instruction.memory_index()]
+            .into_iter()
+            .any(|register| register != Register::None && register.size() != 8);
+    }
+    if is_fp(kind) && bad_addressing {
+        return None;
     }
     let mut base = NO_REG;
     let mut index = NO_REG;
     let mut scale = 0u8;
     let mut memory_flags = 0u8;
     let mut disp = 0i64;
-    let mut unsupported = set_of(kind) == "F16C"
-        || instruction.segment_prefix() != Register::None
-        || instruction.has_lock_prefix();
     if memory_slot != 0 {
-        unsupported |= [instruction.memory_base(), instruction.memory_index()]
-            .into_iter()
-            .any(|register| register != Register::None && register.size() != 8);
         scale = instruction.memory_index_scale() as u8;
         if instruction.is_ip_rel_memory_operand() {
             memory_flags = 1;
@@ -149,14 +191,24 @@ fn site_of(instruction: &iced_x86::Instruction, kind: u8, original: &[u8]) -> Si
             };
         }
     }
-    let mode = if unsupported {
+    let unsupported = set_of(kind) == "F16C" || bad_addressing;
+    let mode = if is_fp(kind) {
+        // No UNSUPPORTED and no int3 (the trap path carries no FP state): 4-byte and 3-byte sites
+        // become JMP_RELOCATE when the scanner sees a plain instruction after them, and sites it
+        // cannot upgrade stay unpatched (scan_segment drops them and counts them).
+        if instruction.len() >= 5 {
+            MODE_JMP
+        } else {
+            MODE_INT3
+        }
+    } else if unsupported {
         MODE_UNSUPPORTED
     } else if instruction.len() >= 5 {
         MODE_JMP
     } else {
         MODE_INT3
     };
-    Site {
+    Some(Site {
         offset: instruction.ip(),
         length: instruction.len() as u8,
         kind,
@@ -174,7 +226,7 @@ fn site_of(instruction: &iced_x86::Instruction, kind: u8, original: &[u8]) -> Si
         original: padded(original),
         relocated: [0u8; 15],
         relocated_len: 0,
-    }
+    })
 }
 
 fn is_plain(instruction: &iced_x86::Instruction, end: u64) -> bool {
@@ -187,11 +239,13 @@ fn is_plain(instruction: &iced_x86::Instruction, end: u64) -> bool {
         && instruction.next_ip() <= end
 }
 
-fn scan_segment(code: &[u8], address: u64) -> Result<Vec<Site>> {
+/// (Sites, fp encodings skipped) of one executable segment, in address order.
+fn scan_segment(code: &[u8], address: u64) -> Result<(Vec<Site>, usize)> {
     let end = address
         .checked_add(code.len() as u64)
         .ok_or_else(|| Error::message("segment address overflow"))?;
     let mut sites = Vec::new();
+    let mut fp_skipped = 0usize;
     let mut targets = HashSet::new();
     let mut candidates: Vec<(usize, u64, Vec<u8>)> = Vec::new();
     let mut pending: Option<usize> = None;
@@ -207,7 +261,11 @@ fn scan_segment(code: &[u8], address: u64) -> Result<Vec<Site>> {
             targets.insert(instruction.near_branch_target());
         }
         if let Some(index) = pending {
-            if is_plain(&instruction, end) {
+            // The jmp needs five bytes: the site plus at least the first bytes of the next
+            // instruction, whose whole bytes the stub re-executes.
+            if is_plain(&instruction, end)
+                && instruction.len() as usize + sites[index].length as usize >= 5
+            {
                 let start = (instruction.ip() - address) as usize;
                 let finish = (instruction.next_ip() - address) as usize;
                 if finish <= code.len() && start <= finish {
@@ -222,10 +280,13 @@ fn scan_segment(code: &[u8], address: u64) -> Result<Vec<Site>> {
         let start = (instruction.ip() - address) as usize;
         let finish = (instruction.next_ip() - address) as usize;
         let original = code.get(start..finish).unwrap_or_default();
-        let site = site_of(&instruction, kind, original);
+        let Some(site) = site_of(&instruction, kind, original) else {
+            fp_skipped += 1;
+            continue;
+        };
         sites.push(site);
         let site_index = sites.len() - 1;
-        if sites[site_index].mode == MODE_INT3 && instruction.len() == 4 {
+        if sites[site_index].mode == MODE_INT3 && (instruction.len() == 3 || instruction.len() == 4) {
             pending = Some(site_index);
         }
     }
@@ -236,7 +297,15 @@ fn scan_segment(code: &[u8], address: u64) -> Result<Vec<Site>> {
             sites[index].relocated_len = relocated.len() as u8;
         }
     }
-    Ok(sites)
+    // FP sites that never got a relocated instruction cannot be patched: the jmp would not fit and
+    // the int3 path carries no FP state. They stay the approximate instruction; count them.
+    let dropped = sites
+        .iter()
+        .filter(|site| is_fp(site.kind) && site.mode == MODE_INT3)
+        .count();
+    fp_skipped += dropped;
+    sites.retain(|site| !(is_fp(site.kind) && site.mode == MODE_INT3));
+    Ok((sites, fp_skipped))
 }
 
 fn push_u64(buffer: &mut Vec<u8>, value: u64) {
@@ -287,7 +356,7 @@ fn encode_table(image: &[u8], sites: &[Site]) -> Vec<u8> {
     table
 }
 
-fn summary(sites: &[Site]) -> String {
+fn summary(sites: &[Site], fp_skipped: usize) -> String {
     let sets: Vec<&str> = sites.iter().map(|site| set_of(site.kind)).collect();
     let modes: Vec<u8> = sites.iter().map(|site| site.mode).collect();
     let per_set = ["MOVBE", "BMI1", "LZCNT", "F16C"]
@@ -304,10 +373,15 @@ fn summary(sites: &[Site]) -> String {
         .iter()
         .filter(|mode| **mode == MODE_UNSUPPORTED)
         .count();
-    format!(
+    let mut line = format!(
         "ISA: {} sites ({per_set}); {relocated} relocated, {int3} int3, {unsupported} unsupported",
         sites.len()
-    )
+    );
+    let fp = sets.iter().filter(|set| **set == "DET").count();
+    if fp != 0 || fp_skipped != 0 {
+        line.push_str(&format!("; {fp} fp sites patched, {fp_skipped} fp encodings skipped"));
+    }
+    line
 }
 
 /// `isa_rewrite.main`: scan the executable segments and write `isa-rewrite.bin`.
@@ -317,18 +391,21 @@ pub fn rewrite(boot: &Path, out: &Path) -> Result<String> {
     let linked =
         crate::boot_linked::read_file(boot).map_err(|error| Error::message(error.to_string()))?;
     let mut sites = Vec::new();
+    let mut fp_skipped = 0usize;
     for [address, size, flags] in linked.segments {
         if flags & 1 == 0 {
             continue;
         }
         let code = span(&linked.image, address, size)?;
-        sites.extend(scan_segment(code, address)?);
+        let (found, skipped) = scan_segment(code, address)?;
+        sites.extend(found);
+        fp_skipped += skipped;
     }
     let table = encode_table(&linked.image, &sites);
     crate::io::ensure_dir(out)?;
     crate::link_boot::write_output(&out.join("isa-rewrite.bin"), &table)
         .map_err(|error| Error::message(error.to_string()))?;
-    Ok(summary(&sites))
+    Ok(summary(&sites, fp_skipped))
 }
 
 struct Args {
@@ -414,7 +491,7 @@ mod tests {
             relocated: [0; 15],
             relocated_len: 0,
         };
-        let text = summary(&[site(KIND_LZCNT), site(KIND_ANDN), site(KIND_BLSR)]);
+        let text = summary(&[site(KIND_LZCNT), site(KIND_ANDN), site(KIND_BLSR)], 0);
         assert!(text.starts_with("ISA: 3 sites (MOVBE 0, BMI1 2, LZCNT 1, F16C 0);"));
     }
 

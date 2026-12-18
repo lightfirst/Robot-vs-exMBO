@@ -10,7 +10,11 @@
 typedef struct { uint32_t leaf1_ecx, leaf7_ebx, ext1_ecx; } CpuFeatureWords;
 
 CpuFeatureWords cpu_feature_words(void);
-enum { CPU_SET_MOVBE = 1u << 0, CPU_SET_BMI1 = 1u << 1, CPU_SET_LZCNT = 1u << 2, CPU_SET_F16C = 1u << 3 };
+enum { CPU_SET_MOVBE = 1u << 0, CPU_SET_BMI1 = 1u << 1, CPU_SET_LZCNT = 1u << 2, CPU_SET_F16C = 1u << 3,
+       /* rcpss/rcpps/rsqrtss/rsqrtps and their VEX forms: always rewritten, on every CPU. They are
+        * not correctly rounded and Intel and AMD return different values for the same input, which
+        * desyncs lockstep online play; the rewrite computes the exact 1/x and 1/sqrt(x) instead. */
+       CPU_SET_DET = 1u << 4 };
 /* Fatal sets the host lacks (SSE4.2, POPCNT, AVX), comma separated in out; returns how many. */
 int cpu_missing_fatal(CpuFeatureWords words, char *out, size_t size);
 /* Rewritable sets the host lacks (MOVBE, F16C, BMI1, LZCNT): CPU_SET_* mask; names in out. */
