@@ -110,10 +110,12 @@ class ScanSegmentTests(unittest.TestCase):
         self.assertEqual((s.length, s.mode, s.kind, len(s.relocated), s.relocated),
                          (3, isa_rewrite.MODE_JMP_RELOCATE, isa_rewrite.KIND_RSQRTPS, 2, MOV_EAX_ECX))
 
-    def test_three_byte_rsqrtps_without_room_for_the_jmp_is_skipped(self):
-        # The jmp needs five bytes: 3 (site) + at least 2 of the next instruction.
+    def test_three_byte_rsqrtps_without_room_for_the_jmp_falls_back_to_int3(self):
+        # The jmp needs five bytes: 3 (site) + at least 2 of the next instruction. Without room
+        # the site becomes an int3: the trap handler carries the xmm state, so it is rewritten too.
         sites, fp = isa_rewrite.scan_segment(RSQRTPS_XMM + NOP + RET, 0)
-        self.assertEqual((fp, sites), (1, []))
+        self.assertEqual((fp, len(sites)), (0, 1))
+        self.assertEqual((sites[0].kind, sites[0].length, sites[0].mode), (isa_rewrite.KIND_RSQRTPS, 3, isa_rewrite.MODE_INT3))
 
     def test_legacy_rcpss_and_memory_forms_are_sites(self):
         sites, fp = isa_rewrite.scan_segment(RCPSS_XMM + NOP + RET, 0)
@@ -131,11 +133,13 @@ class ScanSegmentTests(unittest.TestCase):
         self.assertEqual((fp, sites), (1, []))
         self.assertNotIn(isa_rewrite.MODE_UNSUPPORTED, [s.mode for s in scan(BEXTR_RIP + RET, 0)])
 
-    def test_adjacent_fp_sites_leave_the_first_one_unpatched(self):
-        # The relocated copy would run the approximate instruction, so the first site is dropped.
+    def test_adjacent_fp_sites_both_get_rewritten(self):
+        # The relocated copy would run the approximate instruction, so the first site falls back
+        # to int3 (the trap handler carries the xmm state) while the second one relocates.
         sites, fp = isa_rewrite.scan_segment(VRSQRTPS_XMM + VRSQRTPS_XMM + NOP + RET, 0)
-        self.assertEqual((fp, len(sites)), (1, 1))
-        self.assertEqual((sites[0].offset, sites[0].mode, sites[0].relocated), (4, isa_rewrite.MODE_JMP_RELOCATE, NOP))
+        self.assertEqual((fp, len(sites)), (0, 2))
+        self.assertEqual((sites[0].offset, sites[0].mode), (0, isa_rewrite.MODE_INT3))
+        self.assertEqual((sites[1].offset, sites[1].mode, sites[1].relocated), (4, isa_rewrite.MODE_JMP_RELOCATE, NOP))
 
     def test_summary_line_gains_an_fp_tail_only_when_fp_sites_exist(self):
         sites = scan(BLSR_ECX + MOVBE_STORE + NOP + bytes.fromhex('c4e2791310') + RET)
@@ -144,7 +148,11 @@ class ScanSegmentTests(unittest.TestCase):
         sites, fp = isa_rewrite.scan_segment(VRSQRTPS_XMM + NOP + RET, 0)
         self.assertEqual(isa_rewrite.summary(sites, fp),
                          'ISA: 1 sites (MOVBE 0, BMI1 0, LZCNT 0, F16C 0); 1 relocated, 0 int3, 0 unsupported; '
-                         '1 fp sites patched, 0 fp encodings skipped')
+                         '1 fp sites patched, 0 fp via int3, 0 fp encodings skipped')
+        sites, fp = isa_rewrite.scan_segment(RSQRTPS_XMM + NOP + RET, 0)
+        self.assertEqual(isa_rewrite.summary(sites, fp),
+                         'ISA: 1 sites (MOVBE 0, BMI1 0, LZCNT 0, F16C 0); 0 relocated, 1 int3, 0 unsupported; '
+                         '0 fp sites patched, 1 fp via int3, 0 fp encodings skipped')
 
 
 def boot_linked(segments):

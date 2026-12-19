@@ -350,30 +350,19 @@ IsaReport isa_rewrite_apply(IsaTable *t, unsigned char *image, unsigned char *st
             report.skipped++;
             continue;
         }
-        if (ISA_IS_FP(s->kind) && s->mode == ISA_MODE_INT3) {
-            /* The generator never emits this (a 4-byte FP site is dropped instead); the int3 path
-             * carries no FP state, so it cannot run the FP helper. */
-            fprintf(stderr, "ISA: site 0x%llx %s skipped: int3 stubs carry no FP state\n",
-                    (unsigned long long)s->offset, isa_kind_name(s->kind));
-            report.skipped++;
-            continue;
-        }
         if (s->mode == ISA_MODE_JMP_RELOCATE && memcmp(site + s->length, s->relocated, s->relocated_length) != 0) {
-            /* A patch or hook changed the instruction the jmp would cover: the stub would run the old copy. */
+            /* A patch or hook changed the instruction the jmp would cover: the stub would run the old copy.
+             * FP sites fall back to int3 (the trap path carries the FP state); integer sites run the
+             * changed instruction from the trap. */
             fprintf(stderr, "ISA: site 0x%llx %s: next instruction changed, int3 fallback\n",
                     (unsigned long long)s->offset, isa_kind_name(s->kind));
             t->sites[i].mode = ISA_MODE_INT3;
-            if (ISA_IS_FP(s->kind)) {
-                fprintf(stderr, "ISA: site 0x%llx %s skipped: int3 stubs carry no FP state\n",
-                        (unsigned long long)s->offset, isa_kind_name(s->kind));
-                report.skipped++;
-                continue;
-            }
         }
         if (s->mode == ISA_MODE_INT3) {
             patch_site(site, s, 0);
             report.int3++;
             report.rewritten++;
+            if (ISA_IS_FP(s->kind)) report.fp++;   /* rewritten via the FP-aware trap path */
             continue;
         }
         unsigned char *stub = stubs + (size_t)i * ISA_STUB_BYTES;
@@ -403,7 +392,13 @@ IsaReport isa_rewrite_apply(IsaTable *t, unsigned char *image, unsigned char *st
 
 /* ---- int3 trap, stub lookup, report ---- */
 
-int isa_rewrite_trap(IsaTable *t, uintptr_t address, IsaRegs *regs, uintptr_t *next_rip) {
+/* int3 at `address` (the CC byte): 1 when it is a rewritten INT3 site. Integer sites run
+ * isa_emulate on regs; FP sites run isa_emulate_fp with `xmm32` — 512 bytes in the stub's state
+ * layout (32 bytes per register, x86 numbering, low 16 = the xmm value) — which the caller built
+ * from the interrupted context and copies back afterwards. FP sites with a NULL `xmm32` are not
+ * handled (the caller reports), and their ymm upper half is left as it was, so int3 FP sites
+ * deviate from the VEX.128 zeroing deterministically on every host. */
+int isa_rewrite_trap(IsaTable *t, uintptr_t address, IsaRegs *regs, void *xmm32, uintptr_t *next_rip) {
     if (!t || !t->image || address < (uintptr_t)t->image) return 0;
     uint64_t offset = address - (uintptr_t)t->image;
     uint32_t lo = 0, hi = t->count;
@@ -414,7 +409,12 @@ int isa_rewrite_trap(IsaTable *t, uintptr_t address, IsaRegs *regs, uintptr_t *n
     }
     if (lo == t->count || t->sites[lo].offset != offset) return 0;
     if (t->sites[lo].mode != ISA_MODE_INT3 || *(const unsigned char *)address != 0xcc) return 0;
-    isa_emulate(&t->sites[lo], regs);
+    if (ISA_IS_FP(t->sites[lo].kind)) {
+        if (!xmm32) return 0;
+        isa_emulate_fp(&t->sites[lo], regs, xmm32);
+    } else {
+        isa_emulate(&t->sites[lo], regs);
+    }
     t->hits[lo]++;
     *next_rip = address + t->sites[lo].length;
     return 1;

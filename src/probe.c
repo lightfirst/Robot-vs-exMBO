@@ -352,16 +352,27 @@ static void isa_context_regs(CONTEXT *c, IsaRegs *regs, int to_context) {
     for (int i=0;i<16;++i) { if (to_context) *g[i]=regs->gpr[i]; else regs->gpr[i]=*g[i]; }
     if (to_context) c->EFlags=(DWORD)regs->rflags; else regs->rflags=c->EFlags;
 }
+/* CONTEXT <-> the FP stub's 32-byte state slots (the low 128 bits per register). A VEX.128 FP
+ * site's ymm-upper zeroing is not propagated through int3 traps, deterministically on every host. */
+static void isa_fp_regs(CONTEXT *c, unsigned char *fp, int to_context) {
+    M128A *x[16]={&c->Xmm0,&c->Xmm1,&c->Xmm2,&c->Xmm3,&c->Xmm4,&c->Xmm5,&c->Xmm6,&c->Xmm7,
+                  &c->Xmm8,&c->Xmm9,&c->Xmm10,&c->Xmm11,&c->Xmm12,&c->Xmm13,&c->Xmm14,&c->Xmm15};
+    for (int i=0;i<16;++i)
+        memcpy(to_context ? (unsigned char *)x[i] : fp+32*i, to_context ? fp+32*i : (unsigned char *)x[i], 16);
+}
 static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
     const EXCEPTION_RECORD *record=info->ExceptionRecord;
     DWORD code=record->ExceptionCode;
     if (code==EXCEPTION_BREAKPOINT && isa_table) {
         /* An int3 ISA site: emulated here; any other breakpoint goes on to the report below. */
         IsaRegs regs;
+        unsigned char fp[512];
         uintptr_t rip;
         isa_context_regs(info->ContextRecord,&regs,0);
-        if (isa_rewrite_trap(isa_table,(uintptr_t)record->ExceptionAddress,&regs,&rip)) {
+        isa_fp_regs(info->ContextRecord,fp,0);
+        if (isa_rewrite_trap(isa_table,(uintptr_t)record->ExceptionAddress,&regs,fp,&rip)) {
             isa_context_regs(info->ContextRecord,&regs,1);
+            isa_fp_regs(info->ContextRecord,fp,1);
             info->ContextRecord->Rip=(DWORD64)rip;
             return EXCEPTION_CONTINUE_EXECUTION;
         }
@@ -539,13 +550,26 @@ static void fault(int sig, siginfo_t *info, void *context) {
     if (sig == SIGTRAP && point_count && point_trap(((ucontext_t *)context)->uc_mcontext.gregs)) return;
 #endif
     if (sig == SIGTRAP && isa_table) {
-        /* An int3 ISA site (RIP is past the CC byte); any other trap ends in the report below. */
+        /* An int3 ISA site (RIP is past the CC byte); any other trap ends in the report below.
+         * FP sites run isa_emulate_fp with the interrupted thread's xmm state, copied from the
+         * signal frame's FXSAVE image (XMM0-7 at 160, XMM8-15 at 288) into the FP stub's 32-byte
+         * state slots and written back; a VEX.128 site's ymm-upper zeroing is not propagated. */
         greg_t *g = ((ucontext_t *)context)->uc_mcontext.gregs;
+        unsigned char *fx = (unsigned char *)((ucontext_t *)context)->uc_mcontext.fpregs;
         IsaRegs regs;
+        unsigned char fp[512];
         uintptr_t rip;
         for (int i = 0; i < 16; ++i) regs.gpr[i] = (uint64_t)g[isa_gregs[i]];
         regs.rflags = (uint64_t)g[REG_EFL];
-        if (isa_rewrite_trap(isa_table, (uintptr_t)g[REG_RIP] - 1, &regs, &rip)) {
+        if (fx) {
+            for (int i = 0; i < 8; ++i) memcpy(fp + 32*i, fx + 160 + 16*i, 16);
+            for (int i = 8; i < 16; ++i) memcpy(fp + 32*i, fx + 288 + 16*(i-8), 16);
+        }
+        if (isa_rewrite_trap(isa_table, (uintptr_t)g[REG_RIP] - 1, &regs, fx ? fp : NULL, &rip)) {
+            if (fx) {
+                for (int i = 0; i < 8; ++i) memcpy(fx + 160 + 16*i, fp + 32*i, 16);
+                for (int i = 8; i < 16; ++i) memcpy(fx + 288 + 16*(i-8), fp + 32*i, 16);
+            }
             for (int i = 0; i < 16; ++i) g[isa_gregs[i]] = (greg_t)regs.gpr[i];
             g[REG_EFL] = (greg_t)regs.rflags;
             g[REG_RIP] = (greg_t)rip;
@@ -1181,8 +1205,8 @@ int main(int argc, char **argv) {
         if (isa_sets == 0xffffffffu) printf("ISA: forced rewrite of all %u sites (EXMBO_ISA_REWRITE=1), %u skipped\n", r.rewritten, r.skipped);
         else if (cpu_missing_sets) printf("ISA: CPU lacks %s: %u sites rewritten (%u jmp, %u relocated, %u int3), %u skipped\n",
                     missing, r.rewritten, r.jmp, r.relocated, r.int3, r.skipped);
-        else printf("ISA: FP determinism: %u rsqrt/rcp sites rewritten for cross-CPU online play, %u skipped\n",
-                    r.fp, r.skipped);
+        else printf("ISA: FP determinism: %u rsqrt/rcp sites rewritten (%u via int3 traps) for cross-CPU online play, %u skipped\n",
+                    r.fp, r.int3, r.skipped);
         runtime_set_report_hook(isa_report_hook);
         protect(stubs, stub_area, 5);
     }

@@ -35,9 +35,12 @@ unsigned isa_site_set(const IsaSite *s);                 /* CPU_SET_* of the kin
  * each skipped or downgraded site gets one stderr line. */
 IsaReport isa_rewrite_apply(IsaTable *t, unsigned char *image, unsigned char *stubs, unsigned sets);
 
-/* int3 at `address` (the CC byte): 1 when it is a rewritten INT3 site; regs updated, *next_rip = site + its length (4).
- * 0 otherwise, with regs and *next_rip untouched. */
-int isa_rewrite_trap(IsaTable *t, uintptr_t address, IsaRegs *regs, uintptr_t *next_rip);
+/* int3 at `address` (the CC byte): 1 when it is a rewritten INT3 site; regs updated, *next_rip =
+ * site + its length. Integer sites run isa_emulate; FP sites run isa_emulate_fp with `xmm32` —
+ * 512 bytes in the FP stub's state layout (32 bytes per register, low 16 = the xmm value) built
+ * from the interrupted context by the caller, which copies the results back. FP sites with a
+ * NULL `xmm32` are not handled. 0 otherwise, with regs and *next_rip untouched. */
+int isa_rewrite_trap(IsaTable *t, uintptr_t address, IsaRegs *regs, void *xmm32, uintptr_t *next_rip);
 /* Site index whose stub holds rip, or -1. */
 int isa_rewrite_site_of_stub(const IsaTable *t, uintptr_t rip);
 /* "ISA: most executed sites:" then up to 10 lines "  0x<offset> <mnemonic> <hits>" (hits > 0 only),

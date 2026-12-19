@@ -121,9 +121,10 @@ def site_of(ins, kind, original):
             disp = ins.memory_displacement  # iced reports it as u64; the table stores int64
             disp -= (1 << 64) if disp >= 1 << 63 else 0
     if kind in FP_KINDS:
-        # No UNSUPPORTED and no int3 (the trap path carries no FP state): 4-byte and 3-byte sites
-        # become JMP_RELOCATE when the scanner sees a plain instruction after them, and sites it
-        # cannot upgrade stay unpatched (scan_segment drops them and counts them).
+        # No UNSUPPORTED mode (that would stop the game): 4-byte and 3-byte sites become
+        # JMP_RELOCATE when the scanner sees a plain instruction after them, and sites it cannot
+        # upgrade stay as MODE_INT3 — the trap path carries the interrupted thread's xmm state
+        # (isa_rewrite_trap), so they are rewritten too.
         mode = MODE_JMP if ins.len >= 5 else MODE_INT3
     else:
         mode = MODE_UNSUPPORTED if unsupported else MODE_JMP if ins.len >= 5 else MODE_INT3
@@ -164,15 +165,9 @@ def scan_segment(code, address):
     for site, ip, relocated in candidates:
         if ip not in targets:
             site.mode, site.relocated = MODE_JMP_RELOCATE, relocated
-    # FP sites that never got a relocated instruction cannot be patched: the jmp would not fit and
-    # the int3 path carries no FP state. They stay the approximate instruction; count them.
-    kept = []
-    for site in sites:
-        if site.kind in FP_KINDS and site.mode == MODE_INT3:
-            fp_skipped += 1
-            continue
-        kept.append(site)
-    return kept, fp_skipped
+    # FP sites that never got a relocated instruction stay as MODE_INT3: the trap handler runs
+    # isa_emulate_fp with the interrupted thread's xmm state, so they are rewritten too.
+    return sites, fp_skipped
 
 
 def read_boot_linked(data, source='boot-linked.bin'):
@@ -196,9 +191,10 @@ def summary(sites, fp_skipped=0):
     per_set = ', '.join(f'{name} {sets.count(name)}' for name in ('MOVBE', 'BMI1', 'LZCNT', 'F16C'))
     line = (f'ISA: {len(sites)} sites ({per_set}); {modes.count(MODE_JMP_RELOCATE)} relocated, '
             f'{modes.count(MODE_INT3)} int3, {modes.count(MODE_UNSUPPORTED)} unsupported')
-    fp = sets.count('DET')
-    if fp or fp_skipped:
-        line += f'; {fp} fp sites patched, {fp_skipped} fp encodings skipped'
+    fp_jmp = sum(1 for s in sites if s.kind in FP_KINDS and s.mode != MODE_INT3)
+    fp_int3 = sum(1 for s in sites if s.kind in FP_KINDS and s.mode == MODE_INT3)
+    if fp_jmp or fp_int3 or fp_skipped:
+        line += f'; {fp_jmp} fp sites patched, {fp_int3} fp via int3, {fp_skipped} fp encodings skipped'
     return line
 
 
