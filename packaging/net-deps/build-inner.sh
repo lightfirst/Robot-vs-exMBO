@@ -52,15 +52,27 @@ verify() {
     }
 }
 
+# A cached file that no longer matches its pin is downloaded once more: a truncated transfer
+# must not fail every later run through a restored cache.
 fetch() {
     local name=$1 url=$2 hash=$3
     local file=$cache/$name
-    if [[ ! -f $file ]]; then
+    if [[ ! -f $file ]] || ! printf '%s  %s\n' "$hash" "$file" | sha256sum -c - >/dev/null 2>&1; then
         echo "fetch $name"
-        curl -sSfL --proto '=https' --proto-redir '=https' -o "$file.tmp" "$url"
+        rm -f "$file" "$file.tmp"
+        # --retry rides out transient server/CDN resets; a failed or truncated download is
+        # removed so it cannot be moved into the cache. zlib.net has served a mismatching body
+        # through its CDN at least once (CI 2026-12-20) while the file itself was unchanged.
+        curl -sSfL --proto '=https' --proto-redir '=https' --retry 4 --retry-delay 2 \
+             --retry-all-errors -o "$file.tmp" "$url" \
+            || { rm -f "$file.tmp"; echo "fetch $name failed: $url is unreachable or unhealthy from this network" >&2; return 1; }
         mv "$file.tmp" "$file"
+        if ! printf '%s  %s\n' "$hash" "$file" | sha256sum -c - >/dev/null; then
+            echo "SHA-256 mismatch after re-fetch: $file (want $hash)" >&2
+            echo "the bytes at $url changed upstream; update the pin in packaging/net-deps/" >&2
+            exit 1
+        fi
     fi
-    verify "$file" "$hash"
 }
 
 fetch_sig() {
@@ -69,7 +81,9 @@ fetch_sig() {
     local file=$cache/$name
     if [[ ! -f $file ]]; then
         echo "fetch $name"
-        curl -sSfL --proto '=https' --proto-redir '=https' -o "$file.tmp" "$url"
+        curl -sSfL --proto '=https' --proto-redir '=https' --retry 4 --retry-delay 2 \
+             --retry-all-errors -o "$file.tmp" "$url" \
+            || { rm -f "$file.tmp"; echo "fetch $name failed: $url is unreachable or unhealthy from this network" >&2; return 1; }
         mv "$file.tmp" "$file"
     fi
 }
