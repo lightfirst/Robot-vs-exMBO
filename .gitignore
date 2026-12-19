@@ -25,3 +25,4 @@ __pycache__/
 /launcher-rust/target/
 # The Rust-port workspace's build tree (crates/port-core + crates/port-run).
 /target/
+cross-cpu-determinism.patch

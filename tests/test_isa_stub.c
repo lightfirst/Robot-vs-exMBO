@@ -383,6 +383,57 @@ static void test_fp_state_preserved(void) {
     for (int i = 112; i < 128; i++) assert(ymm[i] == 0);
 }
 
+<<<<<<< Updated upstream
+=======
+/* The FP stub's frame must stay below the guest's 128-byte red zone: the game keeps live spill
+ * data there (the port's redzone.cpp exists for the same reason), and a frame that reaches into
+ * it corrupts gameplay state. The canary covers the top of the site's red zone; the last 8 bytes
+ * are skipped because the call itself stores the return address there. */
+static void test_fp_red_zone_untouched(void) {
+    reset_region();
+    IsaSite s = fp_site(F3_AT + 4, 5, ISA_RCPSS, ISA_MODE_JMP, 128, 3, ISA_NO_REG, ISA_NO_REG,
+                        ISA_MEM_SRC, 7, 16, NULL, 0);
+    IsaTable *t = table_of(&s, 1);
+    isa_rewrite_apply(t, image, stubs, 0xffffffffu);
+    unsigned char canary[128];
+    memset(canary, 0xa5, sizeof canary);
+    struct { float pattern[4]; float value; } in = {{1.25f, -2.5f, 3.75f, -4.25f}, 4.0f};
+    float out[4];
+    uint64_t fn = (uint64_t)(uintptr_t)(image + F3_AT);
+    uint64_t in_p = (uint64_t)(uintptr_t)&in, out_p = (uint64_t)(uintptr_t)out;
+    /* After leaq -0x200, the canary at [rsp-0x80, rsp-1] is the region just below the snippet's
+     * stack pointer at the site: exactly where a too-shallow stub frame would write. xmm0 shuttles
+     * each 16-byte piece (movdqu has no memory-to-memory form). */
+    __asm__ volatile("leaq -0x200(%%rsp), %%rsp\n\t"
+                     "movdqu 0(%%rbx), %%xmm0\n\tmovdqu %%xmm0, -0x80(%%rsp)\n\t"
+                     "movdqu 16(%%rbx), %%xmm0\n\tmovdqu %%xmm0, -0x70(%%rsp)\n\t"
+                     "movdqu 32(%%rbx), %%xmm0\n\tmovdqu %%xmm0, -0x60(%%rsp)\n\t"
+                     "movdqu 48(%%rbx), %%xmm0\n\tmovdqu %%xmm0, -0x50(%%rsp)\n\t"
+                     "movdqu 64(%%rbx), %%xmm0\n\tmovdqu %%xmm0, -0x40(%%rsp)\n\t"
+                     "movdqu 80(%%rbx), %%xmm0\n\tmovdqu %%xmm0, -0x30(%%rsp)\n\t"
+                     "movdqu 96(%%rbx), %%xmm0\n\tmovdqu %%xmm0, -0x20(%%rsp)\n\t"
+                     "movdqu 112(%%rbx), %%xmm0\n\tmovdqu %%xmm0, -0x10(%%rsp)\n\t"
+                     "call *%%rax\n\t"
+                     "movdqu -0x80(%%rsp), %%xmm0\n\tmovdqu %%xmm0, 0(%%rbx)\n\t"
+                     "movdqu -0x70(%%rsp), %%xmm0\n\tmovdqu %%xmm0, 16(%%rbx)\n\t"
+                     "movdqu -0x60(%%rsp), %%xmm0\n\tmovdqu %%xmm0, 32(%%rbx)\n\t"
+                     "movdqu -0x50(%%rsp), %%xmm0\n\tmovdqu %%xmm0, 48(%%rbx)\n\t"
+                     "movdqu -0x40(%%rsp), %%xmm0\n\tmovdqu %%xmm0, 64(%%rbx)\n\t"
+                     "movdqu -0x30(%%rsp), %%xmm0\n\tmovdqu %%xmm0, 80(%%rbx)\n\t"
+                     "movdqu -0x20(%%rsp), %%xmm0\n\tmovdqu %%xmm0, 96(%%rbx)\n\t"
+                     "movdqu -0x10(%%rsp), %%xmm0\n\tmovdqu %%xmm0, 112(%%rbx)\n\t"
+                     "leaq 0x200(%%rsp), %%rsp\n\t"
+                     : "+a"(fn), "+D"(in_p), "+S"(out_p)
+                     : "b"(canary)
+                     : "rcx", "rdx", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+                       "memory", "cc",
+                       "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8",
+                       "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+    assert(bits(out[0]) == 0x3e800000u);   /* the site itself still computes the exact result */
+    for (int i = 0; i < 119; i++) assert(canary[i] == 0xa5);
+}
+
+>>>>>>> Stashed changes
 static void test_sets_filter(void) {
     reset_region();
     IsaTable *t = snippet_table();
@@ -663,6 +714,10 @@ int main(int argc, char **argv) {
     test_fp_three_byte_site_relocates();
     test_fp_vex128_zeroes_upper();
     test_fp_state_preserved();
+<<<<<<< Updated upstream
+=======
+    test_fp_red_zone_untouched();
+>>>>>>> Stashed changes
     test_sets_filter();
     test_skipped_when_bytes_differ();
     test_table_mismatch();
