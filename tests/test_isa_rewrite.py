@@ -127,6 +127,20 @@ class ScanSegmentTests(unittest.TestCase):
         s = sites[0]
         self.assertEqual((s.kind, s.width, s.dst, s.mem_slot, s.base, s.mode), (isa_rewrite.KIND_RSQRTSS, 128, 2, 2, 0, isa_rewrite.MODE_JMP))
 
+    def test_vex_scalar_three_operand_forms(self):
+        # vrcpss xmm4, xmm2, xmm3: the value is the third operand; the second supplies bits 127:32.
+        sites, fp = isa_rewrite.scan_segment(bytes.fromhex('c5ea53e3') + NOP + RET, 0)
+        self.assertEqual((fp, len(sites)), (0, 1))
+        s = sites[0]
+        self.assertEqual((s.kind, s.width, s.mode, s.dst, s.src1, s.src2, s.mem_slot),
+                         (isa_rewrite.KIND_VRCPSS, 128, isa_rewrite.MODE_JMP_RELOCATE, 4, 2, 3, 0))
+        # vrcpss xmm4, xmm2, [rdi+0x10]: memory is operand 3 (src2 stays NO_REG, slot 2, base rdi).
+        sites, fp = isa_rewrite.scan_segment(bytes.fromhex('c5ea536710') + RET, 0)
+        self.assertEqual((fp, len(sites)), (0, 1))
+        s = sites[0]
+        self.assertEqual((s.kind, s.mode, s.dst, s.src1, s.src2, s.mem_slot, s.base, s.disp),
+                         (isa_rewrite.KIND_VRCPSS, isa_rewrite.MODE_JMP, 4, 2, isa_rewrite.NO_REG, 2, 7, 16))
+
     def test_fp_encodings_the_stub_cannot_run_are_skipped_not_unsupported(self):
         # A segment prefix cannot be relocated or emulated: leave the instruction alone.
         sites, fp = isa_rewrite.scan_segment(b'\x3e' + VRSQRTPS_XMM + RET, 0)

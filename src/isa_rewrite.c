@@ -85,7 +85,7 @@ static int record_valid(const IsaSite *s, uint64_t image_size) {
     /* 3-byte sites (rsqrtps/rcpps xmm, xmm) also relocate: the jmp covers the site plus the first
      * two bytes of the next instruction, whose whole bytes the stub re-executes. */
     if (s->mode == ISA_MODE_JMP_RELOCATE && ((s->length != 4 && s->length != 3) || s->relocated_length == 0)) return 0;
-    uint64_t end = s->mode == ISA_MODE_JMP_RELOCATE ? 4u + s->relocated_length : s->length;
+    uint64_t end = s->mode == ISA_MODE_JMP_RELOCATE ? (uint64_t)s->length + s->relocated_length : s->length;
     return s->offset <= image_size && end <= image_size - s->offset;
 }
 
@@ -159,14 +159,10 @@ unsigned isa_site_set(const IsaSite *s) {
 /* ---- stub emission (spec 5.5) ---- */
 
 /* The FP stubs work on a larger frame: gpr[16] at [rsp+0x00], ymm0-15 at [rsp+0x80] (32 bytes each),
-<<<<<<< Updated upstream
- * flags from pushfq at [rsp-8]; the guest's rsp is rsp_at_entry = rsp_new + 0x2c0. */
-enum { FP_FRAME = 0x2c0, FP_YMM_AT = 0x80 };
-=======
- * flags from pushfq at [rsp-8]; the guest's rsp is rsp_at_entry = rsp_new + 0x300. The frame is
- * entirely below the guest's 128-byte red zone (see emit_fp_stub). */
+ * flags from pushfq at [rsp-8]; the guest's rsp is rsp_at_entry = rsp_new + 0x300. The 0x80 gap
+ * below the guest's rsp keeps the whole frame below the 128-byte SysV red zone, as the integer
+ * stub's 0x100 frame does. */
 enum { FP_FRAME = 0x300, FP_YMM_AT = 0x80 };
->>>>>>> Stashed changes
 
 static void emit_u8(unsigned char **p, uint8_t v) { *(*p)++ = v; }
 static void emit_u32(unsigned char **p, uint32_t v) { for (int i = 0; i < 4; i++) emit_u8(p, (uint8_t)(v >> 8 * i)); }
@@ -214,25 +210,12 @@ static void emit_ymm_op(unsigned char **p, int reg, int store, unsigned disp) {
 /* Stub for the FP estimate kinds: saves ymm0-15 as well, lets isa_emulate_fp compute the exact
  * result into the saved state and restores everything from it. Same conventions as the integer
  * stub; the guest's MXCSR (rounding, FTZ/DAZ) stays in effect for the helper, as for the real
-<<<<<<< Updated upstream
  * instruction. Like the integer stub it writes its frame below the guest's rsp. */
-static size_t emit_fp_stub(unsigned char *code, const unsigned char *at, const IsaSite *s, uint64_t *hit,
-                           unsigned char *image) {
-    static const uint8_t lea_rsp_down[] = {0x48, 0x8d, 0xa4, 0x24, 0x40, 0xfd, 0xff, 0xff};   /* lea rsp,[rsp-0x2c0] */
-    static const uint8_t lea_rax_rsp_up[] = {0x48, 0x8d, 0x84, 0x24, 0xc0, 0x02, 0x00, 0x00}; /* lea rax,[rsp+0x2c0] */
-    static const uint8_t lea_rsp_up[] = {0x48, 0x8d, 0xa4, 0x24, 0xc0, 0x02, 0x00, 0x00};     /* lea rsp,[rsp+0x2c0] */
-=======
- * instruction.
- * The frame is deliberately deep enough that EVERY write lands at least 129 bytes below the
- * guest's rsp at the site: the game keeps live spill data in its 128-byte red zone (the port's
- * redzone.cpp exists for the same reason), so a shallower frame corrupts gameplay state. With
- * FP_FRAME 0x300 the topmost write (the ymm15 slot at FP_YMM_AT+0x1e0) sits at rsp-0x281. */
 static size_t emit_fp_stub(unsigned char *code, const unsigned char *at, const IsaSite *s, uint64_t *hit,
                            unsigned char *image) {
     static const uint8_t lea_rsp_down[] = {0x48, 0x8d, 0xa4, 0x24, 0x00, 0xfd, 0xff, 0xff};   /* lea rsp,[rsp-0x300] */
     static const uint8_t lea_rax_rsp_up[] = {0x48, 0x8d, 0x84, 0x24, 0x00, 0x03, 0x00, 0x00}; /* lea rax,[rsp+0x300] */
     static const uint8_t lea_rsp_up[] = {0x48, 0x8d, 0xa4, 0x24, 0x00, 0x03, 0x00, 0x00};     /* lea rsp,[rsp+0x300] */
->>>>>>> Stashed changes
     unsigned char *p = code;
     emit_bytes(&p, lea_rsp_down, sizeof lea_rsp_down);
     for (int reg = 0; reg < 16; reg++)
