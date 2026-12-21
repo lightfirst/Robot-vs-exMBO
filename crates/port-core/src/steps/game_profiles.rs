@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 
 use crate::env;
 use crate::error::{Error, Result};
+use crate::game_files;
 use crate::sfo;
 
 pub const STEP: &str = "game-profiles";
@@ -39,15 +40,22 @@ pub fn title_id(game: &Path) -> Option<String> {
 
 /// `game_profiles.module_path(game, name)`: `sce_module/<name>`, else the folder's root.
 pub fn module_path(game: &Path, name: &str) -> Option<PathBuf> {
-    let lower = env::get(env::APP0_LOWER).map(PathBuf::from);
-    module_path_with(game, name, lower.as_deref())
+    module_path_in(&game_files::layers(game), name)
 }
 
 /// [`module_path`] with the base passed explicitly.
 pub fn module_path_with(game: &Path, name: &str, lower: Option<&Path>) -> Option<PathBuf> {
+    module_path_in(&game_files::layers_with(game, lower), name)
+}
+
+/// Both spellings of a bundled module, searched in every layer (update first, then the base).
+fn module_path_in(layers: &[PathBuf], name: &str) -> Option<PathBuf> {
     for relative in [Path::new("sce_module").join(name), PathBuf::from(name)] {
-        if let Some(path) = crate::game_files::find_with(game, lower, relative) {
-            return Some(path);
+        for layer in layers {
+            let candidate = layer.join(&relative);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
     None

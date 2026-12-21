@@ -42,10 +42,11 @@ void ABI isa_emulate_fp(const IsaSite *site, IsaRegs *regs, void *ymm_state) {
     if (scalar) {
         memcpy(dst, out, sizeof(float));                          /* only the low 32 bits change */
         if (vex) memcpy(dst + sizeof(float), state + 32u * site->src1 + sizeof(float),
-                        3u * sizeof(float));                      /* upper bits come from operand 2 */
+                        3u * sizeof(float));                      /* bits 127:32 come from operand 2 */
     } else {
         memcpy(dst, out, bytes);
-        if (site->kind == ISA_VRCPPS || site->kind == ISA_VRSQRTPS)
-            memset(dst + 16, 0, 16);                              /* VEX.128 zeroes the ymm upper half */
     }
+    /* Every VEX.128 encoding (packed or scalar) zeroes the destination's ymm upper half; the legacy
+     * SSE forms keep it and the 256-bit packed forms write all of dst. */
+    if (vex) memset(dst + 16, 0, 16);
 }
